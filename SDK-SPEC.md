@@ -40,6 +40,16 @@ Session = `{"user": User, "session_id", "access_token", "refresh_token", "token_
 TokenPair = the same without `user`.
 User = `{"id", "region", "email", "email_verified", "name", "country", "status", "labels", "created_at", "last_sign_in_at"}`.
 
+
+**Two-factor authentication (since SDK contract 0.3).** `signIn`, `verifySignUp`,
+`signInWithCode` and `confirmPasswordReset` can answer `200 {"status":"mfa_required","mfa_token"}`
+instead of a Session when the user has TOTP on. Nothing is stored; the SDK returns the token and
+the app asks for a code, then `verifyMfa({mfaToken, code})` → `POST /v1/client/sign_in/mfa
+{"mfa_token","code"}` → Session (code = 6-digit TOTP or a recovery code; the challenge lives 5
+minutes and allows 5 attempts). Signed-in users manage TOTP with Bearer access token:
+`POST /v1/client/mfa/totp/setup` → `{secret, otpauth_url}`, `POST /v1/client/mfa/totp/enable
+{code}` → `{recovery_codes}`, `POST /v1/client/mfa/totp/disable {code}` → 204.
+
 Rules:
 - Store the refresh token in the platform's secure storage (Keychain, Android Keystore /
   EncryptedSharedPreferences, `localStorage` only when the developer opts in; memory by default
