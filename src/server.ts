@@ -57,23 +57,36 @@ export interface Application {
 }
 
 export interface AdminOptions {
-  /** Tenant API key `fk_live_…`. Keep it on the server. */
-  apiKey: string;
+  /**
+   * A secret key (`sk_live_…`) for one application, or an organization API key (`fk_live_…`)
+   * for all applications. Creating applications needs an organization key. Keep it on the server.
+   */
+  apiKey?: string;
+  /** Same as `apiKey`; reads well with `process.env.FOXLOGIN_SECRET_KEY`. Wins when both are set. */
+  secretKey?: string;
   baseUrl?: string;
   fetch?: typeof fetch;
 }
 
-/** Management API client for your backend. */
+/**
+ * Management API client for your backend. Pass a secret key (`sk_live_…`) for one application,
+ * or an organization API key (`fk_live_…`) for all applications.
+ */
 export class FoxLoginAdmin {
   private readonly base: string;
   private readonly key: string;
   private readonly fetchImpl: typeof fetch;
 
   constructor(opts: AdminOptions) {
-    if (!opts.apiKey?.startsWith("fk_")) {
-      throw new FoxLoginError({ status: 0, code: "invalid_api_key", message: "Use a tenant API key (fk_live_…)." });
+    const key = opts.secretKey ?? opts.apiKey;
+    if (!key || !(key.startsWith("sk_") || key.startsWith("fk_"))) {
+      throw new FoxLoginError({
+        status: 0,
+        code: "invalid_api_key",
+        message: "Use a secret key (sk_live_…) or an organization API key (fk_live_…).",
+      });
     }
-    this.key = opts.apiKey;
+    this.key = key;
     this.base = (opts.baseUrl ?? `${ISSUER}`).replace(/\/$/, "");
     this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
   }

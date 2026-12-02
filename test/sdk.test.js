@@ -101,6 +101,20 @@ test("admin client sends the API key and maps 409", async () => {
   await assert.rejects(admin.users.create("app_1", { email: "dup@b.com", country: "DE" }), (e) => e.code === "email_exists" && e.details.user_id === "usr_eu_9");
 });
 
+test("admin client accepts a secret key and rejects other keys", async () => {
+  const f = mockFetch({ "/v1/applications/app_1/users/usr_eu_1": { body: user } });
+  const admin = new FoxLoginAdmin({ apiKey: "sk_live_eu_x", fetch: f, baseUrl: "https://api.test" });
+  assert.equal((await admin.users.get("app_1", "usr_eu_1")).id, "usr_eu_1");
+  assert.equal(f.calls[0].init.headers.authorization, "Bearer sk_live_eu_x");
+  const viaAlias = new FoxLoginAdmin({ secretKey: "sk_live_eu_y", fetch: f, baseUrl: "https://api.test" });
+  await viaAlias.users.get("app_1", "usr_eu_1");
+  assert.equal(f.calls[1].init.headers.authorization, "Bearer sk_live_eu_y");
+  const invalid = (e) => e instanceof FoxLoginError && e.code === "invalid_api_key" && e.message.includes("sk_live_");
+  assert.throws(() => new FoxLoginAdmin({ apiKey: "pk_live_eu_x" }), invalid);
+  assert.throws(() => new FoxLoginAdmin({ secretKey: "pk_live_eu_x" }), invalid);
+  assert.throws(() => new FoxLoginAdmin({}), invalid);
+});
+
 test("passwordless and reset calls hit the right paths and store the session", async () => {
   const f = mockFetch({
     "/v1/client/sign_in/email_code": { status: 202, body: { status: "code_sent" } },
