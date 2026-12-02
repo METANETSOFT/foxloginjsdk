@@ -100,3 +100,20 @@ test("admin client sends the API key and maps 409", async () => {
   assert.equal(f.calls[0].init.headers.authorization, "Bearer fk_live_x");
   await assert.rejects(admin.users.create("app_1", { email: "dup@b.com", country: "DE" }), (e) => e.code === "email_exists" && e.details.user_id === "usr_eu_9");
 });
+
+test("passwordless and reset calls hit the right paths and store the session", async () => {
+  const f = mockFetch({
+    "/v1/client/sign_in/email_code": { status: 202, body: { status: "code_sent" } },
+    "/v1/client/sign_in/email_code/verify": { body: { user, ...pair(7) } },
+    "/v1/client/password_reset": { status: 202, body: { status: "code_sent" } },
+    "/v1/client/password_reset/confirm": { body: { user, ...pair(8) } },
+  });
+  const fox = new FoxLogin({ publishableKey: "pk_live_tr_x", fetch: f });
+  assert.deepEqual(await fox.sendSignInCode({ email: "a@b.com" }), { status: "code_sent" });
+  await fox.signInWithCode({ email: "a@b.com", code: "123456" });
+  assert.equal(await fox.getToken(), "at7");
+  assert.deepEqual(await fox.startPasswordReset({ email: "a@b.com" }), { status: "code_sent" });
+  await fox.confirmPasswordReset({ email: "a@b.com", code: "654321", password: "new-password" });
+  assert.equal(await fox.getToken(), "at8");
+  assert.equal(new URL(f.calls[0].url).host, "tr.auth.foxlogin.app");
+});

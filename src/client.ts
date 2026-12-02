@@ -154,6 +154,30 @@ export class FoxLogin {
     return s.user;
   }
 
+  /** Emails a sign-in code. Always resolves to `{status: "code_sent"}`. */
+  sendSignInCode(input: { email: string }): Promise<{ status: "code_sent" }> {
+    return this.post("/v1/client/sign_in/email_code", input);
+  }
+
+  /** Signs in with the emailed code (passwordless). */
+  async signInWithCode(input: { email: string; code: string }): Promise<User> {
+    const s = await this.post<Session>("/v1/client/sign_in/email_code/verify", input);
+    await this.save(s.user, s);
+    return s.user;
+  }
+
+  /** Emails a password reset code. Always resolves to `{status: "code_sent"}`. */
+  startPasswordReset(input: { email: string }): Promise<{ status: "code_sent" }> {
+    return this.post("/v1/client/password_reset", input);
+  }
+
+  /** Sets the new password with the emailed code, ends all other sessions and signs in. */
+  async confirmPasswordReset(input: { email: string; code: string; password: string }): Promise<User> {
+    const s = await this.post<Session>("/v1/client/password_reset/confirm", input);
+    await this.save(s.user, s);
+    return s.user;
+  }
+
   /**
    * A valid access token, refreshed first when it expires within 60 seconds; null when signed
    * out. Concurrent calls share one refresh (refresh tokens rotate, so two parallel refreshes

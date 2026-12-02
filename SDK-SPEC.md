@@ -30,6 +30,10 @@ Header on every call: `X-Fox-Publishable-Key: <pk>`. JSON bodies. Errors use the
 | `signIn({email, password})` | `POST /v1/client/sign_in` | same | `200` Session |
 | `refresh()` | `POST /v1/client/token` | `{"refresh_token"}` | `200` TokenPair (new refresh token; the old one is now invalid) |
 | `signOut()` | `POST /v1/client/sign_out` | `{"refresh_token"}` | `204` |
+| `sendSignInCode({email})` | `POST /v1/client/sign_in/email_code` | same | `202 {"status":"code_sent"}` — always |
+| `signInWithCode({email, code})` | `POST /v1/client/sign_in/email_code/verify` | same | `200` Session |
+| `startPasswordReset({email})` | `POST /v1/client/password_reset` | same | `202 {"status":"code_sent"}` — always |
+| `confirmPasswordReset({email, code, password})` | `POST /v1/client/password_reset/confirm` | same | `200` Session; all earlier sessions end |
 | `getToken()` | — | — | a valid access token, refreshing first when it expires in < 60 s; `null` when signed out |
 
 Session = `{"user": User, "session_id", "access_token", "refresh_token", "token_type": "Bearer", "expires_in": 600}`.
