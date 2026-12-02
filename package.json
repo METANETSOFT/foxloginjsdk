@@ -1,0 +1,28 @@
+{
+  "name": "foxlogin",
+  "version": "0.1.0",
+  "description": "Fox Login SDK for browsers and Node.js: sign-up, sign-in, sessions, token verification and the Management API. User data stays in its own region (EU, TR).",
+  "license": "MIT",
+  "author": "METANETSOFT",
+  "homepage": "https://foxlogin.app",
+  "repository": { "type": "git", "url": "git+https://github.com/METANETSOFT/foxloginjsdk.git" },
+  "bugs": { "url": "https://github.com/METANETSOFT/foxloginjsdk/issues" },
+  "keywords": ["auth", "authentication", "login", "jwt", "data-residency", "kvkk", "gdpr", "foxlogin"],
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "sideEffects": false,
+  "files": ["dist", "README.md", "LICENSE", "CHANGELOG.md"],
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
+    "./server": { "types": "./dist/server.d.ts", "import": "./dist/server.js" }
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test test/",
+    "prepublishOnly": "npm test"
+  },
+  "dependencies": { "jose": "^6.1.0" },
+  "devDependencies": { "typescript": "^5.9.0", "@types/node": "^22.0.0" }
+}

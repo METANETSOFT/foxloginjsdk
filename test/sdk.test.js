@@ -1,0 +1,102 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { generateKeyPair, exportJWK, SignJWT, createLocalJWKSet } from "jose";
+import { FoxLogin, FoxLoginError, regionFromPublishableKey } from "../dist/index.js";
+import { verifyToken, FoxLoginAdmin } from "../dist/server.js";
+
+const user = { id: "usr_eu_1", region: "EU", email: "a@b.com", email_verified: true, name: null, country: "DE", status: "active", labels: {}, created_at: "2026-12-02T00:00:00Z", last_sign_in_at: null };
+const pair = (n) => ({ session_id: "ses_1", access_token: `at${n}`, refresh_token: `rt${n}`, token_type: "Bearer", expires_in: 600 });
+
+function mockFetch(routes) {
+  const calls = [];
+  const fn = async (url, init) => {
+    const path = new URL(url).pathname;
+    calls.push({ url, path, init, body: init.body ? JSON.parse(init.body) : undefined });
+    const r = routes[path];
+    if (!r) return new Response(JSON.stringify({ error: { code: "not_found", message: "nope" } }), { status: 404 });
+    const { status = 200, body, headers } = typeof r === "function" ? await r(calls.at(-1)) : r;
+    return new Response(status === 204 ? null : JSON.stringify(body), { status, headers });
+  };
+  fn.calls = calls;
+  return fn;
+}
+
+test("region comes from the publishable key", () => {
+  assert.equal(regionFromPublishableKey("pk_live_tr_abc"), "tr");
+  assert.equal(new FoxLogin({ publishableKey: "pk_live_eu_x" }).baseUrl, "https://eu.auth.foxlogin.app");
+  assert.throws(() => regionFromPublishableKey("pk_live_abc"), FoxLoginError);
+});
+
+test("sign-in stores the session and sends the publishable key", async () => {
+  const f = mockFetch({ "/v1/client/sign_in": { body: { user, ...pair(1) } } });
+  const fox = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f });
+  const states = [];
+  fox.onChange((s) => states.push(s.status));
+  assert.equal((await fox.signIn({ email: "a@b.com", password: "pw" })).id, "usr_eu_1");
+  assert.equal(f.calls[0].init.headers["x-fox-publishable-key"], "pk_live_eu_x");
+  assert.equal(await fox.getToken(), "at1");
+  assert.deepEqual(states, ["signed_in"]);
+});
+
+test("concurrent getToken calls share one refresh", async () => {
+  let n = 1;
+  const f = mockFetch({
+    "/v1/client/sign_in": { body: { user, ...pair(1), expires_in: 30 } },
+    "/v1/client/token": async () => {
+      await new Promise((r) => setTimeout(r, 20));
+      n += 1;
+      return { body: pair(n) };
+    },
+  });
+  const fox = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f });
+  await fox.signIn({ email: "a@b.com", password: "pw" });
+  const tokens = await Promise.all([fox.getToken(), fox.getToken(), fox.getToken()]);
+  assert.deepEqual(tokens, ["at2", "at2", "at2"]);
+  assert.equal(f.calls.filter((c) => c.path === "/v1/client/token").length, 1);
+});
+
+test("invalid refresh token signs out", async () => {
+  const f = mockFetch({
+    "/v1/client/sign_in": { body: { user, ...pair(1), expires_in: 1 } },
+    "/v1/client/token": { status: 401, body: { error: { code: "invalid_refresh_token", message: "x" } } },
+  });
+  const fox = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f });
+  await fox.signIn({ email: "a@b.com", password: "pw" });
+  assert.equal(await fox.getToken(), null);
+  assert.equal(fox.state.status, "signed_out");
+});
+
+test("errors carry code, status and Retry-After", async () => {
+  const f = mockFetch({ "/v1/client/sign_in": { status: 429, headers: { "retry-after": "60" }, body: { error: { code: "rate_limited", message: "slow", retryable: true } } } });
+  const fox = new FoxLogin({ publishableKey: "pk_live_tr_x", fetch: f });
+  await assert.rejects(fox.signIn({ email: "a@b.com", password: "pw" }), (e) => e instanceof FoxLoginError && e.code === "rate_limited" && e.retryAfter === 60 && e.status === 429);
+});
+
+test("verifyToken accepts EdDSA tokens from the key set and rejects others", async () => {
+  const { publicKey, privateKey } = await generateKeyPair("EdDSA", { crv: "Ed25519" });
+  const jwk = { ...(await exportJWK(publicKey)), kid: "eu-v1", alg: "EdDSA", use: "sig" };
+  const keys = createLocalJWKSet({ keys: [jwk] });
+  const now = Math.floor(Date.now() / 1000);
+  const sign = (claims, iss = "https://api.foxlogin.app") =>
+    new SignJWT(claims).setProtectedHeader({ alg: "EdDSA", kid: "eu-v1" }).setIssuer(iss).setIssuedAt(now).setExpirationTime(now + 600).setSubject("usr_eu_1").sign(privateKey);
+  const token = await sign({ rgn: "EU", app: "app_1", sid: "ses_1", labels: {} });
+  const claims = await verifyToken(token, { keys });
+  assert.equal(claims.sub, "usr_eu_1");
+  await assert.rejects(verifyToken(token, { keys, applicationId: "app_other" }), (e) => e.code === "wrong_application");
+  await assert.rejects(verifyToken(await sign({}, "https://evil.example"), { keys }), (e) => e.code === "invalid_token");
+  const none = `${Buffer.from(JSON.stringify({ alg: "none", kid: "eu-v1" })).toString("base64url")}.${Buffer.from(JSON.stringify({ sub: "x", iss: "https://api.foxlogin.app", exp: now + 600 })).toString("base64url")}.`;
+  await assert.rejects(verifyToken(none, { keys }), (e) => e.code === "invalid_token");
+});
+
+test("admin client sends the API key and maps 409", async () => {
+  const f = mockFetch({
+    "/v1/applications/app_1/users": (c) =>
+      c.body.email === "dup@b.com"
+        ? { status: 409, body: { error: { code: "email_exists", message: "exists", details: { user_id: "usr_eu_9" } } } }
+        : { status: 201, body: user },
+  });
+  const admin = new FoxLoginAdmin({ apiKey: "fk_live_x", fetch: f, baseUrl: "https://api.test" });
+  assert.equal((await admin.users.create("app_1", { email: "a@b.com", country: "DE" })).id, "usr_eu_1");
+  assert.equal(f.calls[0].init.headers.authorization, "Bearer fk_live_x");
+  await assert.rejects(admin.users.create("app_1", { email: "dup@b.com", country: "DE" }), (e) => e.code === "email_exists" && e.details.user_id === "usr_eu_9");
+});

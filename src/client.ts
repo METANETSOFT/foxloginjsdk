@@ -1,0 +1,208 @@
+import { FoxLoginError, request } from "./errors.js";
+import type { Session, TokenPair, User } from "./types.js";
+
+/** Where the session (refresh token and user) is kept between page loads. */
+export interface SessionStorage {
+  get(key: string): string | null | Promise<string | null>;
+  set(key: string, value: string): void | Promise<void>;
+  remove(key: string): void | Promise<void>;
+}
+
+/** Keeps the session in memory only: signed out after a reload. The safe default. */
+export function memoryStorage(): SessionStorage {
+  const m = new Map<string, string>();
+  return { get: (k) => m.get(k) ?? null, set: (k, v) => void m.set(k, v), remove: (k) => void m.delete(k) };
+}
+
+/** Keeps the session in `localStorage`. Opt in only if you accept XSS exposure of the refresh token. */
+export function localStorageStorage(): SessionStorage {
+  return {
+    get: (k) => globalThis.localStorage?.getItem(k) ?? null,
+    set: (k, v) => globalThis.localStorage?.setItem(k, v),
+    remove: (k) => globalThis.localStorage?.removeItem(k),
+  };
+}
+
+export interface FoxLoginOptions {
+  /** `pk_live_<region>_…` from the dashboard. The region is read from it. */
+  publishableKey: string;
+  /** Override the region host (tests, self-hosting). */
+  baseUrl?: string;
+  storage?: SessionStorage;
+  fetch?: typeof fetch;
+}
+
+export type AuthState = { status: "signed_in"; user: User } | { status: "signed_out" };
+
+interface Stored {
+  user: User;
+  refresh_token: string;
+  access_token: string;
+  expires_at: number;
+}
+
+/** `pk_live_eu_…` → `eu`. */
+export function regionFromPublishableKey(key: string): string {
+  const m = /^pk_(?:live|test)_([a-z]{2})_/.exec(key);
+  if (!m?.[1]) {
+    throw new FoxLoginError({ status: 0, code: "invalid_publishable_key", message: "The publishable key must look like pk_live_<region>_…" });
+  }
+  return m[1];
+}
+
+/**
+ * End-user client: sign-up, sign-in, sessions. One instance per application.
+ *
+ * ```ts
+ * const fox = new FoxLogin({ publishableKey: "pk_live_eu_…" });
+ * await fox.signUp({ email, password, country: "TR" });
+ * await fox.verifySignUp({ email, code });
+ * const token = await fox.getToken(); // send to your backend as Bearer
+ * ```
+ */
+export class FoxLogin {
+  readonly baseUrl: string;
+  private readonly key: string;
+  private readonly storage: SessionStorage;
+  private readonly fetchImpl: typeof fetch;
+  private readonly storageKey: string;
+  private session: Stored | null = null;
+  private loaded: Promise<void>;
+  private refreshing: Promise<string | null> | null = null;
+  private listeners = new Set<(s: AuthState) => void>();
+
+  constructor(opts: FoxLoginOptions) {
+    this.key = opts.publishableKey;
+    this.baseUrl = (opts.baseUrl ?? `https://${regionFromPublishableKey(opts.publishableKey)}.auth.foxlogin.app`).replace(/\/$/, "");
+    this.storage = opts.storage ?? memoryStorage();
+    this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
+    this.storageKey = `foxlogin:${opts.publishableKey.slice(0, 24)}`;
+    this.loaded = this.load();
+  }
+
+  private async load(): Promise<void> {
+    const raw = await this.storage.get(this.storageKey);
+    if (raw) {
+      try {
+        this.session = JSON.parse(raw) as Stored;
+      } catch {
+        await this.storage.remove(this.storageKey);
+      }
+    }
+  }
+
+  private post<T>(path: string, body: unknown): Promise<T> {
+    return request<T>(this.fetchImpl, `${this.baseUrl}${path}`, {
+      method: "POST",
+      headers: { "x-fox-publishable-key": this.key },
+      body,
+    });
+  }
+
+  private async save(user: User, t: TokenPair): Promise<void> {
+    this.session = { user, refresh_token: t.refresh_token, access_token: t.access_token, expires_at: Date.now() + t.expires_in * 1000 };
+    await this.storage.set(this.storageKey, JSON.stringify(this.session));
+    this.emit();
+  }
+
+  private async clear(): Promise<void> {
+    const had = this.session !== null;
+    this.session = null;
+    await this.storage.remove(this.storageKey);
+    if (had) this.emit();
+  }
+
+  private emit(): void {
+    const s = this.state;
+    for (const l of this.listeners) l(s);
+  }
+
+  get state(): AuthState {
+    return this.session ? { status: "signed_in", user: this.session.user } : { status: "signed_out" };
+  }
+
+  /** The signed-in user, or null. Await `ready()` first after a page load. */
+  get user(): User | null {
+    return this.session?.user ?? null;
+  }
+
+  /** Resolves once the stored session has been read. */
+  ready(): Promise<void> {
+    return this.loaded;
+  }
+
+  /** Called on sign-in, refresh and sign-out. Returns an unsubscribe function. */
+  onChange(listener: (s: AuthState) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  /** Always resolves to `{status: "verification_sent"}`, also when the address already has an account. */
+  signUp(input: { email: string; password: string; country: string; name?: string }): Promise<{ status: "verification_sent" }> {
+    return this.post("/v1/client/sign_up", input);
+  }
+
+  async verifySignUp(input: { email: string; code: string }): Promise<User> {
+    const s = await this.post<Session>("/v1/client/sign_up/verify", input);
+    await this.save(s.user, s);
+    return s.user;
+  }
+
+  async signIn(input: { email: string; password: string }): Promise<User> {
+    const s = await this.post<Session>("/v1/client/sign_in", input);
+    await this.save(s.user, s);
+    return s.user;
+  }
+
+  /**
+   * A valid access token, refreshed first when it expires within 60 seconds; null when signed
+   * out. Concurrent calls share one refresh (refresh tokens rotate, so two parallel refreshes
+   * would end the session).
+   */
+  async getToken(): Promise<string | null> {
+    await this.loaded;
+    const s = this.session;
+    if (!s) return null;
+    if (s.expires_at - Date.now() > 60_000) return s.access_token;
+    return this.refresh();
+  }
+
+  /** Forces a refresh. Signs out on an invalid refresh token. */
+  refresh(): Promise<string | null> {
+    this.refreshing ??= this.doRefresh().finally(() => {
+      this.refreshing = null;
+    });
+    return this.refreshing;
+  }
+
+  private async doRefresh(): Promise<string | null> {
+    await this.loaded;
+    const s = this.session;
+    if (!s) return null;
+    try {
+      const t = await this.post<TokenPair>("/v1/client/token", { refresh_token: s.refresh_token });
+      await this.save(s.user, t);
+      return t.access_token;
+    } catch (e) {
+      if (e instanceof FoxLoginError && e.status === 401) {
+        await this.clear();
+        return null;
+      }
+      throw e;
+    }
+  }
+
+  /** Ends the session on the server and locally. */
+  async signOut(): Promise<void> {
+    await this.loaded;
+    const s = this.session;
+    await this.clear();
+    if (s) {
+      try {
+        await this.post<void>("/v1/client/sign_out", { refresh_token: s.refresh_token });
+      } catch {
+        // Already signed out locally; the server session expires on its own.
+      }
+    }
+  }
+}
