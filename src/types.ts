@@ -35,3 +35,12 @@ export interface SessionClaims {
   iat: number;
   exp: number;
 }
+
+/** Returned instead of a session when the user has two-factor authentication on. */
+export interface MfaRequired {
+  status: "mfa_required";
+  mfa_token: string;
+}
+
+/** Result of a sign-in step: the signed-in user, or a second factor to ask for. */
+export type SignInResult = { status: "signed_in"; user: User } | { status: "mfa_required"; mfaToken: string };

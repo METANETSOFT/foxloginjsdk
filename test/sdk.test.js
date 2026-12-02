@@ -32,7 +32,7 @@ test("sign-in stores the session and sends the publishable key", async () => {
   const fox = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f });
   const states = [];
   fox.onChange((s) => states.push(s.status));
-  assert.equal((await fox.signIn({ email: "a@b.com", password: "pw" })).id, "usr_eu_1");
+  assert.equal((await fox.signIn({ email: "a@b.com", password: "pw" })).user.id, "usr_eu_1");
   assert.equal(f.calls[0].init.headers["x-fox-publishable-key"], "pk_live_eu_x");
   assert.equal(await fox.getToken(), "at1");
   assert.deepEqual(states, ["signed_in"]);
@@ -116,4 +116,17 @@ test("passwordless and reset calls hit the right paths and store the session", a
   await fox.confirmPasswordReset({ email: "a@b.com", code: "654321", password: "new-password" });
   assert.equal(await fox.getToken(), "at8");
   assert.equal(new URL(f.calls[0].url).host, "tr.auth.foxlogin.app");
+});
+
+test("mfa_required is returned, nothing is stored, and verifyMfa finishes the sign-in", async () => {
+  const f = mockFetch({
+    "/v1/client/sign_in": { body: { status: "mfa_required", mfa_token: "mfa_abc" } },
+    "/v1/client/sign_in/mfa": (c) => ({ body: c.body.mfa_token === "mfa_abc" && c.body.code === "123456" ? { user, ...pair(9) } : {} }),
+  });
+  const fox = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f });
+  const r = await fox.signIn({ email: "a@b.com", password: "pw" });
+  assert.deepEqual(r, { status: "mfa_required", mfaToken: "mfa_abc" });
+  assert.equal(fox.state.status, "signed_out");
+  assert.equal((await fox.verifyMfa({ mfaToken: r.mfaToken, code: "123456" })).id, "usr_eu_1");
+  assert.equal(await fox.getToken(), "at9");
 });

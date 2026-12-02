@@ -1,5 +1,5 @@
 import { FoxLoginError, request } from "./errors.js";
-import type { Session, TokenPair, User } from "./types.js";
+import type { MfaRequired, Session, SignInResult, TokenPair, User } from "./types.js";
 
 /** Where the session (refresh token and user) is kept between page loads. */
 export interface SessionStorage {
@@ -137,19 +137,32 @@ export class FoxLogin {
     return () => this.listeners.delete(listener);
   }
 
+  private async completeSignIn(path: string, body: unknown): Promise<SignInResult> {
+    const r = await this.post<Session | MfaRequired>(path, body);
+    if ("status" in r && r.status === "mfa_required") {
+      return { status: "mfa_required", mfaToken: r.mfa_token };
+    }
+    const s = r as Session;
+    await this.save(s.user, s);
+    return { status: "signed_in", user: s.user };
+  }
+
   /** Always resolves to `{status: "verification_sent"}`, also when the address already has an account. */
   signUp(input: { email: string; password: string; country: string; name?: string }): Promise<{ status: "verification_sent" }> {
     return this.post("/v1/client/sign_up", input);
   }
 
-  async verifySignUp(input: { email: string; code: string }): Promise<User> {
-    const s = await this.post<Session>("/v1/client/sign_up/verify", input);
-    await this.save(s.user, s);
-    return s.user;
+  verifySignUp(input: { email: string; code: string }): Promise<SignInResult> {
+    return this.completeSignIn("/v1/client/sign_up/verify", input);
   }
 
-  async signIn(input: { email: string; password: string }): Promise<User> {
-    const s = await this.post<Session>("/v1/client/sign_in", input);
+  signIn(input: { email: string; password: string }): Promise<SignInResult> {
+    return this.completeSignIn("/v1/client/sign_in", input);
+  }
+
+  /** Second step when a sign-in returned `mfa_required`: a TOTP or recovery code. */
+  async verifyMfa(input: { mfaToken: string; code: string }): Promise<User> {
+    const s = await this.post<Session>("/v1/client/sign_in/mfa", { mfa_token: input.mfaToken, code: input.code });
     await this.save(s.user, s);
     return s.user;
   }
@@ -160,10 +173,8 @@ export class FoxLogin {
   }
 
   /** Signs in with the emailed code (passwordless). */
-  async signInWithCode(input: { email: string; code: string }): Promise<User> {
-    const s = await this.post<Session>("/v1/client/sign_in/email_code/verify", input);
-    await this.save(s.user, s);
-    return s.user;
+  signInWithCode(input: { email: string; code: string }): Promise<SignInResult> {
+    return this.completeSignIn("/v1/client/sign_in/email_code/verify", input);
   }
 
   /** Emails a password reset code. Always resolves to `{status: "code_sent"}`. */
@@ -172,10 +183,8 @@ export class FoxLogin {
   }
 
   /** Sets the new password with the emailed code, ends all other sessions and signs in. */
-  async confirmPasswordReset(input: { email: string; code: string; password: string }): Promise<User> {
-    const s = await this.post<Session>("/v1/client/password_reset/confirm", input);
-    await this.save(s.user, s);
-    return s.user;
+  confirmPasswordReset(input: { email: string; code: string; password: string }): Promise<SignInResult> {
+    return this.completeSignIn("/v1/client/password_reset/confirm", input);
   }
 
   /**

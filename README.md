@@ -18,9 +18,12 @@ import { FoxLogin } from "foxlogin";
 const fox = new FoxLogin({ publishableKey: "pk_live_tr_…" });
 
 await fox.signUp({ email, password, country: "TR", name }); // always { status: "verification_sent" }
-const user = await fox.verifySignUp({ email, code });       // 6-digit code from the email
+await fox.verifySignUp({ email, code });                   // 6-digit code from the email
 
-await fox.signIn({ email, password });
+const r = await fox.signIn({ email, password });
+if (r.status === "mfa_required") {
+  await fox.verifyMfa({ mfaToken: r.mfaToken, code: totpCodeFromUser });
+}
 fox.onChange((s) => console.log(s.status));
 
 // Send this to your backend; it refreshes itself before it expires.
