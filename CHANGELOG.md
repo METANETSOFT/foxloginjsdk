@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.0 — 2026-12-04
+
+- Multi-region: users are stored in their country's region. `signUp` sends to the region of
+  `country`; `signIn`, email codes and password reset ask `/v1/client/locate` first; refresh,
+  sign-out, 2FA and profile calls go to the session's region; Google codes are exchanged at
+  `fox_region`. New `regionForCountry(country)` and the `regionHosts` option.
+- `isValidEmail`, `isValidPhone`, `normalizePhone`, `isValidUsername` (international phone
+  numbers with the country code) and `checkAvailability({ field, value })` for usernames and
+  phone numbers. `signUp` rejects a malformed email or phone before sending.
+
 ## 0.5.0 — 2026-12-03
 
 - `getProfile()` and `updateProfile({ name, profile })`: the signed-in user reads and changes

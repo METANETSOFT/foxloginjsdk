@@ -36,6 +36,29 @@ await fox.signOut();
 Sessions live in memory by default. To keep users signed in across reloads, pass
 `storage: localStorageStorage()` (or your own `SessionStorage`).
 
+### Where users are stored
+
+You never pick a region. Each user is stored in the region of the country they choose at
+sign-up (Türkiye → TR, every other country → EU), and the SDK sends every call to the right
+place: sign-up to the country's region, sign-in and codes to the region that has the address,
+session calls (refresh, sign-out, 2FA, profile) to the user's region. Your code is the same
+for every user.
+
+### Check input before sending
+
+```ts
+import { isValidEmail, isValidPhone, normalizePhone, isValidUsername } from "foxlogin";
+
+isValidEmail("ayse@anka.com.tr");        // true
+normalizePhone("+90 532 123 45 67");     // "+905321234567" (the country code is required)
+isValidPhone("0532 123 45 67");          // false
+await fox.checkAvailability({ field: "username", value: "ece" }); // { available: true, … }
+```
+
+`checkAvailability` works for usernames and phone numbers (unique in the application across
+all regions). Email addresses are never checked this way, so nobody can find out which
+addresses have accounts.
+
 ### Sign in with Google
 
 ```ts

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPair, exportJWK, SignJWT, createLocalJWKSet } from "jose";
-import { FoxLogin, FoxLoginError, regionFromPublishableKey } from "../dist/index.js";
+import { FoxLogin, FoxLoginError, regionFromPublishableKey, isValidEmail, isValidPhone, isValidUsername, normalizePhone } from "../dist/index.js";
 import { verifyToken, FoxLoginAdmin } from "../dist/server.js";
 
 const user = { id: "usr_eu_1", region: "EU", email: "a@b.com", email_verified: true, name: null, country: "DE", status: "active", labels: {}, created_at: "2026-12-02T00:00:00Z", last_sign_in_at: null };
@@ -191,4 +191,51 @@ test("profile: read and update with the access token", async () => {
   const call = f.calls.at(-1);
   assert.equal(call.init.method, "PATCH");
   assert.equal(call.init.headers.authorization, "Bearer at1");
+});
+
+test("multi-region: sign-up goes to the country's region, sign-in to the address's region", async () => {
+  const hosts = [];
+  const tr = { ...user, id: "usr_tr_1", region: "TR", country: "TR" };
+  const f = async (url, init) => {
+    const u = new URL(url);
+    hosts.push(`${u.host}${u.pathname}`);
+    const body = init.body ? JSON.parse(init.body) : undefined;
+    const json = (b, status = 200) => new Response(status === 204 ? null : JSON.stringify(b), { status });
+    if (u.pathname === "/v1/client/app") return json({ regions: { hosts: { EU: "https://eu.auth.foxlogin.app", TR: "https://tr.auth.foxlogin.app" }, countries: { TR: "TR" }, default: "EU" } });
+    if (u.pathname === "/v1/client/sign_up") return u.host.startsWith("tr.") ? json({ status: "verification_sent" }, 202) : json({ error: { code: "wrong_region", message: "x", details: { region: "TR", host: "https://tr.auth.foxlogin.app" } } }, 409);
+    if (u.pathname === "/v1/client/sign_up/verify" || u.pathname === "/v1/client/sign_in") return u.host.startsWith("tr.") ? json({ user: tr, ...pair(3) }) : json({ error: { code: "invalid_credentials", message: "x" } }, 401);
+    if (u.pathname === "/v1/client/locate") return json({ region: body.email.endsWith(".tr") ? "TR" : "EU", host: body.email.endsWith(".tr") ? "https://tr.auth.foxlogin.app" : "https://eu.auth.foxlogin.app" });
+    if (u.pathname === "/v1/client/token") return json(pair(4));
+    if (u.pathname === "/v1/client/sign_out") return json(null, 204);
+    return json({ error: { code: "not_found", message: "x" } }, 404);
+  };
+  const fox = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f });
+  await fox.signUp({ email: "ayse@anka.com.tr", password: "correct horse battery", country: "tr" });
+  assert.ok(hosts.includes("tr.auth.foxlogin.app/v1/client/sign_up"));
+  assert.ok(!hosts.includes("eu.auth.foxlogin.app/v1/client/sign_up"), "never sent to the wrong region");
+  await fox.verifySignUp({ email: "ayse@anka.com.tr", code: "123456" });
+  assert.equal(fox.user.region, "TR");
+  await fox.refresh();
+  assert.ok(hosts.includes("tr.auth.foxlogin.app/v1/client/token"), "refresh at the session's region");
+  await fox.signOut();
+  assert.ok(hosts.includes("tr.auth.foxlogin.app/v1/client/sign_out"));
+  const fresh = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f });
+  await fresh.signIn({ email: "ayse@anka.com.tr", password: "correct horse battery" });
+  assert.ok(hosts.includes("eu.auth.foxlogin.app/v1/client/locate"));
+  assert.equal(fresh.user.id, "usr_tr_1");
+  await assert.rejects(fresh.signUp({ email: "not-an-email", password: "x".repeat(10), country: "DE" }), (e) => e.code === "invalid_email");
+  await assert.rejects(fresh.signUp({ email: "a@b.co", password: "x".repeat(10), country: "DE", profile: { phone: "0532 123" } }), (e) => e.code === "invalid_field" && e.details.field === "phone");
+});
+
+test("validators", () => {
+  assert.equal(isValidEmail("ayse@anka.com.tr"), true);
+  assert.equal(isValidEmail("ayse@anka"), false);
+  assert.equal(isValidEmail("a b@c.de"), false);
+  assert.equal(isValidEmail("a@b..co"), false);
+  assert.equal(normalizePhone("+90 (532) 123-45-67"), "+905321234567");
+  assert.equal(isValidPhone("05321234567"), false, "needs + and the country code");
+  assert.equal(isValidPhone("+1 415 555 2671"), true);
+  assert.equal(isValidUsername("ece_k"), true);
+  assert.equal(isValidUsername("ec"), false);
+  assert.equal(isValidUsername("a@b"), false);
 });

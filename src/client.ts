@@ -1,5 +1,6 @@
 import { FoxLoginError, request } from "./errors.js";
 import type { MfaRequired, Session, SignInResult, TokenPair, User } from "./types.js";
+import { isValidEmail, normalizePhone } from "./validate.js";
 
 /** Where the session (refresh token and user) is kept between page loads. */
 export interface SessionStorage {
@@ -26,8 +27,10 @@ export function localStorageStorage(): SessionStorage {
 export interface FoxLoginOptions {
   /** `pk_live_<region>_…` from the dashboard. The region is read from it. */
   publishableKey: string;
-  /** Override the region host (tests, self-hosting). */
+  /** Override the entry region host (tests, self-hosting). */
   baseUrl?: string;
+  /** Override region hosts, e.g. `{ EU: "http://localhost:8081", TR: "http://localhost:8082" }`. */
+  regionHosts?: Record<string, string>;
   storage?: SessionStorage;
   fetch?: typeof fetch;
 }
@@ -35,6 +38,8 @@ export interface FoxLoginOptions {
 export type AuthState = { status: "signed_in"; user: User } | { status: "signed_out" };
 
 interface Stored {
+  /** Host of the user's region: refresh, sign-out, MFA and profile calls go there. */
+  host?: string;
   user: User;
   refresh_token: string;
   access_token: string;
@@ -80,6 +85,8 @@ export interface AppConfig {
     custom: { key: string; label: string; type: "text" | "number" | "date" | "boolean" | "select" | "url"; mode: FieldRule["mode"]; editable: boolean; options?: string[] }[];
   };
   country_restriction: { mode: "all" | "only_listed"; countries: string[] };
+  /** Users live in their country's region: hosts per region and the country → region map. */
+  regions?: { hosts: Record<string, string>; countries: Record<string, string>; default: string };
 }
 
 export class FoxLogin {
@@ -92,6 +99,11 @@ export class FoxLogin {
   private loaded: Promise<void>;
   private refreshing: Promise<string | null> | null = null;
   private listeners = new Set<(s: AuthState) => void>();
+  private readonly hostOverrides: Record<string, string>;
+  private config: Promise<AppConfig> | null = null;
+  /** Email → host of its region (from sign-up or `locate`), so codes are checked where they were sent. */
+  private emailHosts = new Map<string, string>();
+  private mfaHosts = new Map<string, string>();
 
   constructor(opts: FoxLoginOptions) {
     this.key = opts.publishableKey;
@@ -99,6 +111,7 @@ export class FoxLogin {
     this.storage = opts.storage ?? memoryStorage();
     this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
     this.storageKey = `foxlogin:${opts.publishableKey.slice(0, 24)}`;
+    this.hostOverrides = Object.fromEntries(Object.entries(opts.regionHosts ?? {}).map(([k, v]) => [k.toUpperCase(), v.replace(/\/$/, "")]));
     this.loaded = this.load();
   }
 
@@ -113,16 +126,57 @@ export class FoxLogin {
     }
   }
 
-  private post<T>(path: string, body: unknown): Promise<T> {
-    return request<T>(this.fetchImpl, `${this.baseUrl}${path}`, {
+  /** Host of a region: an override, the application's map, or `https://<region>.auth.foxlogin.app`. */
+  private async hostOf(region: string): Promise<string> {
+    const r = region.toUpperCase();
+    if (this.hostOverrides[r]) return this.hostOverrides[r];
+    const cfg = await this.getAppConfig().catch(() => null);
+    return cfg?.regions?.hosts?.[r] ?? `https://${r.toLowerCase()}.auth.foxlogin.app`;
+  }
+
+  /** Which region a country's users are stored in (from the application's map; TR → TR, others → EU). */
+  async regionForCountry(country: string): Promise<string> {
+    const cfg = await this.getAppConfig().catch(() => null);
+    const c = country.trim().toUpperCase();
+    return cfg?.regions?.countries?.[c] ?? cfg?.regions?.default ?? (c === "TR" ? "TR" : "EU");
+  }
+
+  /**
+   * The region host where this address signs in (asks Fox Login once per address and caches
+   * it). Fox Login answers without telling whether the address has an account.
+   */
+  private async hostForEmail(email: string): Promise<string> {
+    const k = email.trim().toLowerCase();
+    const known = this.emailHosts.get(k);
+    if (known) return known;
+    let r: { region: string; host: string };
+    try {
+      r = await this.post<{ region: string; host: string }>("/v1/client/locate", { email });
+    } catch (e) {
+      if (e instanceof FoxLoginError && (e.code === "rate_limited" || e.code === "invalid_publishable_key")) throw e;
+      return this.baseUrl; // older servers: single region
+    }
+    const host = this.hostOverrides[r.region.toUpperCase()] ?? r.host.replace(/\/$/, "");
+    this.emailHosts.set(k, host);
+    return host;
+  }
+
+  private async sessionHost(): Promise<string> {
+    const s = this.session;
+    if (!s) return this.baseUrl;
+    return s.host ?? (await this.hostOf(s.user.region));
+  }
+
+  private post<T>(path: string, body: unknown, host: string = this.baseUrl): Promise<T> {
+    return request<T>(this.fetchImpl, `${host}${path}`, {
       method: "POST",
       headers: { "x-fox-publishable-key": this.key },
       body,
     });
   }
 
-  private async save(user: User, t: TokenPair): Promise<void> {
-    this.session = { user, refresh_token: t.refresh_token, access_token: t.access_token, expires_at: Date.now() + t.expires_in * 1000 };
+  private async save(user: User, t: TokenPair, host?: string): Promise<void> {
+    this.session = { host: host ?? this.session?.host, user, refresh_token: t.refresh_token, access_token: t.access_token, expires_at: Date.now() + t.expires_in * 1000 };
     await this.storage.set(this.storageKey, JSON.stringify(this.session));
     this.emit();
   }
@@ -159,13 +213,16 @@ export class FoxLogin {
     return () => this.listeners.delete(listener);
   }
 
-  private async completeSignIn(path: string, body: unknown): Promise<SignInResult> {
-    const r = await this.post<Session | MfaRequired>(path, body);
+  private async completeSignIn(path: string, body: unknown, host: string = this.baseUrl): Promise<SignInResult> {
+    const r = await this.post<Session | MfaRequired>(path, body, host);
     if ("status" in r && r.status === "mfa_required") {
+      this.mfaHosts.set(r.mfa_token, host);
       return { status: "mfa_required", mfaToken: r.mfa_token };
     }
     const s = r as Session;
-    await this.save(s.user, s);
+    // The session belongs to the user's region (a Google sign-up may be created elsewhere).
+    const sessionHost = s.user?.region ? await this.hostOf(s.user.region) : host;
+    await this.save(s.user, s, sessionHost);
     return { status: "signed_in", user: s.user };
   }
 
@@ -174,50 +231,82 @@ export class FoxLogin {
    * user fields the sign-up form should show (off / optional / required) and the providers.
    */
   getAppConfig(): Promise<AppConfig> {
-    return request<AppConfig>(this.fetchImpl, `${this.baseUrl}/v1/client/app`, { method: "GET", headers: { "x-fox-publishable-key": this.key } });
+    this.config ??= request<AppConfig>(this.fetchImpl, `${this.baseUrl}/v1/client/app`, { method: "GET", headers: { "x-fox-publishable-key": this.key } }).catch((e) => {
+      this.config = null;
+      throw e;
+    });
+    return this.config;
+  }
+
+  /**
+   * Is this username or phone number valid and still free in the application (all regions)?
+   * Use it while the user types in a sign-up or profile form. Email addresses can't be checked
+   * (that would reveal which addresses have accounts).
+   */
+  checkAvailability(input: { field: "username" | "phone"; value: string }): Promise<{ field: string; value: string; available: boolean }> {
+    return this.post("/v1/client/check", input);
   }
 
   /**
    * Always resolves to `{status: "verification_sent"}`, also when the address already has an
    * account. `profile` holds the values of the application's user fields (see `getAppConfig`).
    */
-  signUp(input: { email: string; password: string; country: string; name?: string; profile?: Record<string, unknown> }): Promise<{ status: "verification_sent" }> {
-    return this.post("/v1/client/sign_up", input);
+  async signUp(input: { email: string; password: string; country: string; name?: string; profile?: Record<string, unknown> }): Promise<{ status: "verification_sent" }> {
+    if (!isValidEmail(input.email)) {
+      throw new FoxLoginError({ status: 0, code: "invalid_email", message: "Enter a valid email address.", details: { field: "email" } });
+    }
+    const phone = input.profile?.phone;
+    if (typeof phone === "string" && phone.trim() && !normalizePhone(phone)) {
+      throw new FoxLoginError({ status: 0, code: "invalid_field", message: "phone: an international number such as +905321234567.", details: { field: "phone" } });
+    }
+    // The user is stored in their country's region: send the sign-up to that region's host.
+    let host = await this.hostOf(await this.regionForCountry(input.country));
+    try {
+      await this.post("/v1/client/sign_up", input, host);
+    } catch (e) {
+      if (!(e instanceof FoxLoginError && e.code === "wrong_region" && typeof e.details.host === "string")) throw e;
+      host = this.hostOverrides[String(e.details.region ?? "").toUpperCase()] ?? e.details.host;
+      await this.post("/v1/client/sign_up", input, host);
+    }
+    this.emailHosts.set(input.email.trim().toLowerCase(), host);
+    return { status: "verification_sent" };
   }
 
-  verifySignUp(input: { email: string; code: string }): Promise<SignInResult> {
-    return this.completeSignIn("/v1/client/sign_up/verify", input);
+  async verifySignUp(input: { email: string; code: string }): Promise<SignInResult> {
+    return this.completeSignIn("/v1/client/sign_up/verify", input, await this.hostForEmail(input.email));
   }
 
-  signIn(input: { email: string; password: string }): Promise<SignInResult> {
-    return this.completeSignIn("/v1/client/sign_in", input);
+  async signIn(input: { email: string; password: string }): Promise<SignInResult> {
+    return this.completeSignIn("/v1/client/sign_in", input, await this.hostForEmail(input.email));
   }
 
   /** Second step when a sign-in returned `mfa_required`: a TOTP or recovery code. */
   async verifyMfa(input: { mfaToken: string; code: string }): Promise<User> {
-    const s = await this.post<Session>("/v1/client/sign_in/mfa", { mfa_token: input.mfaToken, code: input.code });
-    await this.save(s.user, s);
+    const host = this.mfaHosts.get(input.mfaToken) ?? this.baseUrl;
+    const s = await this.post<Session>("/v1/client/sign_in/mfa", { mfa_token: input.mfaToken, code: input.code }, host);
+    this.mfaHosts.delete(input.mfaToken);
+    await this.save(s.user, s, host);
     return s.user;
   }
 
   /** Emails a sign-in code. Always resolves to `{status: "code_sent"}`. */
-  sendSignInCode(input: { email: string }): Promise<{ status: "code_sent" }> {
-    return this.post("/v1/client/sign_in/email_code", input);
+  async sendSignInCode(input: { email: string }): Promise<{ status: "code_sent" }> {
+    return this.post("/v1/client/sign_in/email_code", input, await this.hostForEmail(input.email));
   }
 
   /** Signs in with the emailed code (passwordless). */
-  signInWithCode(input: { email: string; code: string }): Promise<SignInResult> {
-    return this.completeSignIn("/v1/client/sign_in/email_code/verify", input);
+  async signInWithCode(input: { email: string; code: string }): Promise<SignInResult> {
+    return this.completeSignIn("/v1/client/sign_in/email_code/verify", input, await this.hostForEmail(input.email));
   }
 
   /** Emails a password reset code. Always resolves to `{status: "code_sent"}`. */
-  startPasswordReset(input: { email: string }): Promise<{ status: "code_sent" }> {
-    return this.post("/v1/client/password_reset", input);
+  async startPasswordReset(input: { email: string }): Promise<{ status: "code_sent" }> {
+    return this.post("/v1/client/password_reset", input, await this.hostForEmail(input.email));
   }
 
   /** Sets the new password with the emailed code, ends all other sessions and signs in. */
-  confirmPasswordReset(input: { email: string; code: string; password: string }): Promise<SignInResult> {
-    return this.completeSignIn("/v1/client/password_reset/confirm", input);
+  async confirmPasswordReset(input: { email: string; code: string; password: string }): Promise<SignInResult> {
+    return this.completeSignIn("/v1/client/password_reset/confirm", input, await this.hostForEmail(input.email));
   }
 
   /**
@@ -246,7 +335,7 @@ export class FoxLogin {
     const s = this.session;
     if (!s) return null;
     try {
-      const t = await this.post<TokenPair>("/v1/client/token", { refresh_token: s.refresh_token });
+      const t = await this.post<TokenPair>("/v1/client/token", { refresh_token: s.refresh_token }, await this.sessionHost());
       await this.save(s.user, t);
       return t.access_token;
     } catch (e) {
@@ -308,7 +397,9 @@ export class FoxLogin {
     const err = q.get("fox_error");
     if (err) throw new FoxLoginError({ status: 400, code: err, message: `Google sign-in did not finish (${err}).`, retryable: err !== "access_denied" });
     if (q.get("fox_status") === "country_required") return { status: "country_required", ticket: q.get("fox_ticket") ?? "" };
-    return this.completeSignIn("/v1/client/oauth/token", { code: q.get("fox_code") });
+    // The code was issued by the user's region (`fox_region`), which may not be the entry one.
+    const region = q.get("fox_region");
+    return this.completeSignIn("/v1/client/oauth/token", { code: q.get("fox_code") }, region ? await this.hostOf(region) : this.baseUrl);
   }
 
   /** New Google user: creates the account in the chosen country and signs in. */
@@ -320,7 +411,7 @@ export class FoxLogin {
   async getProfile(): Promise<User> {
     const token = await this.getToken();
     if (!token) throw new FoxLoginError({ status: 401, code: "signed_out", message: "Sign in first.", retryable: false });
-    const u = await request<User>(this.fetchImpl, `${this.baseUrl}/v1/client/profile`, { method: "GET", headers: { authorization: `Bearer ${token}` } });
+    const u = await request<User>(this.fetchImpl, `${await this.sessionHost()}/v1/client/profile`, { method: "GET", headers: { authorization: `Bearer ${token}` } });
     await this.updateStoredUser(u);
     return u;
   }
@@ -333,7 +424,7 @@ export class FoxLogin {
   async updateProfile(input: { name?: string | null; profile?: Record<string, unknown> }): Promise<User> {
     const token = await this.getToken();
     if (!token) throw new FoxLoginError({ status: 401, code: "signed_out", message: "Sign in first.", retryable: false });
-    const u = await request<User>(this.fetchImpl, `${this.baseUrl}/v1/client/profile`, { method: "PATCH", headers: { authorization: `Bearer ${token}` }, body: input });
+    const u = await request<User>(this.fetchImpl, `${await this.sessionHost()}/v1/client/profile`, { method: "PATCH", headers: { authorization: `Bearer ${token}` }, body: input });
     await this.updateStoredUser(u);
     return u;
   }
@@ -349,10 +440,11 @@ export class FoxLogin {
   async signOut(): Promise<void> {
     await this.loaded;
     const s = this.session;
+    const host = await this.sessionHost();
     await this.clear();
     if (s) {
       try {
-        await this.post<void>("/v1/client/sign_out", { refresh_token: s.refresh_token });
+        await this.post<void>("/v1/client/sign_out", { refresh_token: s.refresh_token }, host);
       } catch {
         // Already signed out locally; the server session expires on its own.
       }
