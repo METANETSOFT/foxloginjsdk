@@ -36,6 +36,32 @@ await fox.signOut();
 Sessions live in memory by default. To keep users signed in across reloads, pass
 `storage: localStorageStorage()` (or your own `SessionStorage`).
 
+### Sign in with Google
+
+```ts
+// On your sign-in page (the redirect URI must be listed under Redirect URLs in the dashboard):
+fox.signInWithGoogle({ redirectUri: "https://your.app/auth/callback" });
+
+// On https://your.app/auth/callback:
+const r = await fox.handleRedirect();      // null when the URL is not a Fox Login return
+if (r?.status === "country_required") {
+  await fox.completeGoogleSignUp({ ticket: r.ticket, country: "TR" }); // ask the user first
+} else if (r?.status === "mfa_required") {
+  await fox.verifyMfa({ mfaToken: r.mfaToken, code });
+}
+```
+
+Whether Google shows Fox Login's app or your own Google app is set in the dashboard; the code
+is the same in both cases.
+
+### Sign-up fields
+
+```ts
+const app = await fox.getAppConfig();     // sign-in methods and user fields of the application
+// app.user_fields.fields.username.mode === "required" → show a required username input
+await fox.signUp({ email, password, country: "TR", name, profile: { username: "ayse", plan: "pro" } });
+```
+
 ## On your server: check tokens and manage users
 
 ```ts

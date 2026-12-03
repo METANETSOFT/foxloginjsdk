@@ -60,6 +60,28 @@ export function regionFromPublishableKey(key: string): string {
  * const token = await fox.getToken(); // send to your backend as Bearer
  * ```
  */
+const STATE_KEY = "foxlogin:google_state";
+
+function randomState(): string {
+  const b = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(b);
+  return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+export interface FieldRule { mode: "off" | "optional" | "required"; editable: boolean }
+export interface AppConfig {
+  id: string;
+  name: string;
+  region: string;
+  sign_in: { password: boolean; email_code: boolean };
+  providers: { google: { enabled: boolean } };
+  user_fields: {
+    fields: Record<string, FieldRule>;
+    custom: { key: string; label: string; type: "text" | "number" | "date" | "boolean" | "select" | "url"; mode: FieldRule["mode"]; editable: boolean; options?: string[] }[];
+  };
+  country_restriction: { mode: "all" | "only_listed"; countries: string[] };
+}
+
 export class FoxLogin {
   readonly baseUrl: string;
   private readonly key: string;
@@ -147,8 +169,19 @@ export class FoxLogin {
     return { status: "signed_in", user: s.user };
   }
 
-  /** Always resolves to `{status: "verification_sent"}`, also when the address already has an account. */
-  signUp(input: { email: string; password: string; country: string; name?: string }): Promise<{ status: "verification_sent" }> {
+  /**
+   * The application's public configuration: name, region, which sign-in methods are on, the
+   * user fields the sign-up form should show (off / optional / required) and the providers.
+   */
+  getAppConfig(): Promise<AppConfig> {
+    return request<AppConfig>(this.fetchImpl, `${this.baseUrl}/v1/client/app`, { method: "GET", headers: { "x-fox-publishable-key": this.key } });
+  }
+
+  /**
+   * Always resolves to `{status: "verification_sent"}`, also when the address already has an
+   * account. `profile` holds the values of the application's user fields (see `getAppConfig`).
+   */
+  signUp(input: { email: string; password: string; country: string; name?: string; profile?: Record<string, unknown> }): Promise<{ status: "verification_sent" }> {
     return this.post("/v1/client/sign_up", input);
   }
 
@@ -223,6 +256,64 @@ export class FoxLogin {
       }
       throw e;
     }
+  }
+
+  /**
+   * The URL that starts Google sign-in. `redirectUri` must be one of the application's
+   * redirect URLs. Fox Login picks the Google app itself (its own, or the application's own
+   * when set up in the dashboard), so this URL is the same in both modes.
+   */
+  googleSignInUrl(input: { redirectUri: string; state?: string; country?: string }): string {
+    const q = new URLSearchParams({ publishable_key: this.key, redirect_uri: input.redirectUri });
+    if (input.state) q.set("state", input.state);
+    if (input.country) q.set("country", input.country);
+    return `${this.baseUrl}/v1/oauth/google/start?${q}`;
+  }
+
+  /**
+   * Browser: sends the user to Google. A random `state` is kept in sessionStorage and checked
+   * by `handleRedirect` when the browser comes back to `redirectUri`.
+   */
+  signInWithGoogle(input: { redirectUri: string; country?: string }): void {
+    const state = randomState();
+    try {
+      globalThis.sessionStorage?.setItem(STATE_KEY, state);
+    } catch {
+      /* storage blocked: the state check is skipped */
+    }
+    globalThis.location.assign(this.googleSignInUrl({ ...input, state }));
+  }
+
+  /**
+   * Call on the page Google sign-in returns to (with its URL, by default `location.href`).
+   * Resolves to `null` when the URL is not a Fox Login return; otherwise signs in
+   * (`signed_in` / `mfa_required`), or asks for the user's country first
+   * (`country_required` + `ticket`, then call `completeGoogleSignUp`). Throws `FoxLoginError`
+   * with the code from `fox_error` when the sign-in did not finish.
+   */
+  async handleRedirect(url: string = globalThis.location?.href ?? ""): Promise<SignInResult | { status: "country_required"; ticket: string } | null> {
+    const u = new URL(url);
+    const q = u.searchParams;
+    if (!q.has("fox_code") && !q.has("fox_status") && !q.has("fox_error")) return null;
+    let expected: string | null = null;
+    try {
+      expected = globalThis.sessionStorage?.getItem(STATE_KEY) ?? null;
+      globalThis.sessionStorage?.removeItem(STATE_KEY);
+    } catch {
+      expected = null;
+    }
+    if (expected && q.get("state") !== expected) {
+      throw new FoxLoginError({ status: 400, code: "invalid_state", message: "The sign-in did not start in this browser. Start again.", retryable: false });
+    }
+    const err = q.get("fox_error");
+    if (err) throw new FoxLoginError({ status: 400, code: err, message: `Google sign-in did not finish (${err}).`, retryable: err !== "access_denied" });
+    if (q.get("fox_status") === "country_required") return { status: "country_required", ticket: q.get("fox_ticket") ?? "" };
+    return this.completeSignIn("/v1/client/oauth/token", { code: q.get("fox_code") });
+  }
+
+  /** New Google user: creates the account in the chosen country and signs in. */
+  completeGoogleSignUp(input: { ticket: string; country: string }): Promise<SignInResult> {
+    return this.completeSignIn("/v1/client/oauth/complete", input);
   }
 
   /** Ends the session on the server and locally. */

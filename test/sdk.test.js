@@ -144,3 +144,34 @@ test("mfa_required is returned, nothing is stored, and verifyMfa finishes the si
   assert.equal((await fox.verifyMfa({ mfaToken: r.mfaToken, code: "123456" })).id, "usr_eu_1");
   assert.equal(await fox.getToken(), "at9");
 });
+
+test("google: start URL, redirect handling with state check, country step", async () => {
+  const store = new Map();
+  globalThis.sessionStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: (k) => store.delete(k) };
+  let assigned = "";
+  globalThis.location = { assign: (u) => (assigned = u), href: "" };
+  const f = mockFetch({
+    "/v1/client/oauth/token": (c) => ({ body: c.body.code === "fx1" ? { user, ...pair(7) } : {} }),
+    "/v1/client/oauth/complete": { body: { user: { ...user, country: "TR" }, ...pair(8) } },
+    "/v1/client/app": { body: { id: "app_1", name: "A", region: "EU", sign_in: { password: true, email_code: false }, providers: { google: { enabled: true } }, user_fields: { fields: {}, custom: [] }, country_restriction: { mode: "all", countries: [] } } },
+  });
+  const fox = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f });
+  const url = new URL(fox.googleSignInUrl({ redirectUri: "https://a.example/cb", country: "TR" }));
+  assert.equal(url.origin + url.pathname, "https://eu.auth.foxlogin.app/v1/oauth/google/start");
+  assert.equal(url.searchParams.get("publishable_key"), "pk_live_eu_x");
+  fox.signInWithGoogle({ redirectUri: "https://a.example/cb" });
+  const state = new URL(assigned).searchParams.get("state");
+  assert.ok(state && state.length >= 16);
+  assert.equal(await fox.handleRedirect("https://a.example/cb"), null);
+  await assert.rejects(fox.handleRedirect(`https://a.example/cb?fox_code=fx1&state=other`), (e) => e.code === "invalid_state");
+  fox.signInWithGoogle({ redirectUri: "https://a.example/cb" });
+  const s2 = new URL(assigned).searchParams.get("state");
+  const r = await fox.handleRedirect(`https://a.example/cb?fox_code=fx1&state=${s2}`);
+  assert.equal(r.status, "signed_in");
+  assert.equal(await fox.getToken(), "at7");
+  const c = await fox.handleRedirect("https://a.example/cb?fox_status=country_required&fox_ticket=fxc_1");
+  assert.deepEqual(c, { status: "country_required", ticket: "fxc_1" });
+  assert.equal((await fox.completeGoogleSignUp({ ticket: "fxc_1", country: "TR" })).user.country, "TR");
+  await assert.rejects(fox.handleRedirect("https://a.example/cb?fox_error=access_denied"), (e) => e.code === "access_denied");
+  assert.equal((await fox.getAppConfig()).sign_in.email_code, false);
+});

@@ -9,6 +9,8 @@ export interface User {
   country: string;
   status: "active" | "locked";
   labels: Record<string, string>;
+  /** Values of the application's user fields (username, phone, custom fields…). */
+  profile?: Record<string, unknown>;
   created_at: string;
   last_sign_in_at: string | null;
 }

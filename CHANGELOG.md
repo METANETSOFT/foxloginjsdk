@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.0 — 2026-12-03
+
+- Google sign-in: `googleSignInUrl`, `signInWithGoogle` (keeps a random state),
+  `handleRedirect` (checks the state, exchanges `fox_code`, reports `country_required` or
+  `fox_error`) and `completeGoogleSignUp`. Works the same with Fox Login's Google app and with
+  an application's own Google app.
+- `getAppConfig()` returns the application's sign-in methods and user fields;
+  `signUp` takes `profile` with the values of those fields. `User.profile` holds them.
+
 ## 0.3.1 — 2026-12-02
 
 - `FoxLoginAdmin` accepts per-application secret keys (`sk_live_…`) as well as organization API
