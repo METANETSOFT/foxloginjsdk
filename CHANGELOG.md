@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.0 — 2026-12-04
+
+- Two-factor: `setupTotp()`, `enableTotp({ code })`, `disableTotp({ code })`. Sign-in can
+  return `mfa_setup_required` (application policy "required"); `setupTotp({ mfaToken })` and
+  `enableTotp({ code, mfaToken })` then finish the sign-in. `recoveryCodes` is empty when the
+  application turned them off.
+- Google: `handleRedirect` returns `profile_required` with `fields` (and `country`) when the
+  application requires fields Google does not give; `completeGoogleSignUp` takes `profile`
+  and `country` is optional when the redirect carried one.
+
 ## 0.6.0 — 2026-12-04
 
 - Multi-region: users are stored in their country's region. `signUp` sends to the region of

@@ -40,9 +40,18 @@ export interface SessionClaims {
 
 /** Returned instead of a session when the user has two-factor authentication on. */
 export interface MfaRequired {
-  status: "mfa_required";
+  status: "mfa_required" | "mfa_setup_required";
   mfa_token: string;
 }
 
 /** Result of a sign-in step: the signed-in user, or a second factor to ask for. */
-export type SignInResult = { status: "signed_in"; user: User } | { status: "mfa_required"; mfaToken: string };
+/**
+ * - `signed_in`: done.
+ * - `mfa_required`: ask for the 6-digit (or recovery) code, then `verifyMfa`.
+ * - `mfa_setup_required`: the application requires 2FA and this user has none yet: show the
+ *   QR from `setupTotp({ mfaToken })`, then `enableTotp({ code, mfaToken })` signs in.
+ */
+export type SignInResult = { status: "signed_in"; user: User } | { status: "mfa_required"; mfaToken: string } | { status: "mfa_setup_required"; mfaToken: string };
+
+/** A new Google user must fill in the application's required fields (and maybe the country). */
+export type GoogleProfileRequired = { status: "profile_required"; ticket: string; fields: string[]; country: string | null };

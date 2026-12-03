@@ -239,3 +239,37 @@ test("validators", () => {
   assert.equal(isValidUsername("ec"), false);
   assert.equal(isValidUsername("a@b"), false);
 });
+
+test("2FA required by the application: setup and enable with the mfaToken finish the sign-in", async () => {
+  const f = mockFetch({
+    "/v1/client/sign_in": { body: { status: "mfa_setup_required", mfa_token: "mfa_s1" } },
+    "/v1/client/mfa/totp/setup": (c) => ({ status: c.body.mfa_token === "mfa_s1" ? 200 : 401, body: { secret: "ABC", otpauth_url: "otpauth://totp/x" } }),
+    "/v1/client/mfa/totp/enable": (c) => ({ body: c.body.mfa_token === "mfa_s1" && c.body.code === "123456" ? { recovery_codes: [], user, ...pair(9) } : {} }),
+  });
+  const fox = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f, regionHosts: { EU: "https://eu.auth.foxlogin.app" } });
+  const r = await fox.signIn({ email: "a@b.com", password: "pw" });
+  assert.deepEqual(r, { status: "mfa_setup_required", mfaToken: "mfa_s1" });
+  assert.equal(fox.state.status, "signed_out");
+  assert.deepEqual(await fox.setupTotp({ mfaToken: "mfa_s1" }), { secret: "ABC", otpauthUrl: "otpauth://totp/x" });
+  const done = await fox.enableTotp({ code: "123456", mfaToken: "mfa_s1" });
+  assert.deepEqual(done.recoveryCodes, []);
+  assert.equal(done.user.id, user.id);
+  assert.equal(await fox.getToken(), "at9");
+  // Signed in: the same calls use the access token.
+  const g = mockFetch({ "/v1/client/mfa/totp/disable": { status: 204 } });
+  fox.fetchImpl = g;
+  await fox.disableTotp({ code: "654321" });
+  assert.equal(g.calls[0].init.headers.authorization, "Bearer at9");
+});
+
+test("google: profile_required carries the fields; completeGoogleSignUp sends them", async () => {
+  const f = mockFetch({
+    "/v1/client/oauth/complete": (c) => ({ body: c.body.profile?.username === "ada" ? { user: { ...user, profile: { username: "ada" } }, ...pair(5) } : {} }),
+  });
+  const fox = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f });
+  const r = await fox.handleRedirect("https://a.example/cb?fox_status=profile_required&fox_ticket=fxc_2&fox_fields=username,phone&fox_country=DE");
+  assert.deepEqual(r, { status: "profile_required", ticket: "fxc_2", fields: ["username", "phone"], country: "DE" });
+  await assert.rejects(fox.completeGoogleSignUp({ ticket: "fxc_2", profile: { username: "ada", phone: "0532" } }), (e) => e.code === "invalid_field");
+  const s = await fox.completeGoogleSignUp({ ticket: "fxc_2", profile: { username: "ada", phone: "+905321112233" } });
+  assert.equal(s.user.profile.username, "ada");
+});

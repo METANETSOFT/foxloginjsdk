@@ -69,6 +69,10 @@ fox.signInWithGoogle({ redirectUri: "https://your.app/auth/callback" });
 const r = await fox.handleRedirect();      // null when the URL is not a Fox Login return
 if (r?.status === "country_required") {
   await fox.completeGoogleSignUp({ ticket: r.ticket, country: "TR" }); // ask the user first
+} else if (r?.status === "profile_required") {
+  // The application requires fields Google doesn't give (r.fields, e.g. ["username"]).
+  // Ask for them (and the country when r.country is null); fix errors and send again.
+  await fox.completeGoogleSignUp({ ticket: r.ticket, country: r.country ?? "TR", profile: { username: "ada" } });
 } else if (r?.status === "mfa_required") {
   await fox.verifyMfa({ mfaToken: r.mfaToken, code });
 }
@@ -76,6 +80,25 @@ if (r?.status === "country_required") {
 
 Whether Google shows Fox Login's app or your own Google app is set in the dashboard; the code
 is the same in both cases.
+
+### Two-factor authentication
+
+```ts
+// The signed-in user turns 2FA on in their settings:
+const { otpauthUrl } = await fox.setupTotp();          // show as a QR code
+const { recoveryCodes } = await fox.enableTotp({ code }); // first code from the app; show the codes once
+await fox.disableTotp({ code });
+
+// Application policy "required" (dashboard › Login settings › 2FA): a user without 2FA
+// sets it up during sign-in, before getting a session.
+const r = await fox.signIn({ email, password });
+if (r.status === "mfa_setup_required") {
+  const { otpauthUrl } = await fox.setupTotp({ mfaToken: r.mfaToken });
+  const { user, recoveryCodes } = await fox.enableTotp({ code, mfaToken: r.mfaToken }); // signed in
+}
+```
+
+`recoveryCodes` is empty when the application turned recovery codes off.
 
 ### Sign-up fields
 

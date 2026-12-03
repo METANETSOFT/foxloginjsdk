@@ -1,5 +1,5 @@
 import { FoxLoginError, request } from "./errors.js";
-import type { MfaRequired, Session, SignInResult, TokenPair, User } from "./types.js";
+import type { GoogleProfileRequired, MfaRequired, Session, SignInResult, TokenPair, User } from "./types.js";
 import { isValidEmail, normalizePhone } from "./validate.js";
 
 /** Where the session (refresh token and user) is kept between page loads. */
@@ -215,9 +215,9 @@ export class FoxLogin {
 
   private async completeSignIn(path: string, body: unknown, host: string = this.baseUrl): Promise<SignInResult> {
     const r = await this.post<Session | MfaRequired>(path, body, host);
-    if ("status" in r && r.status === "mfa_required") {
+    if ("status" in r && (r.status === "mfa_required" || r.status === "mfa_setup_required")) {
       this.mfaHosts.set(r.mfa_token, host);
-      return { status: "mfa_required", mfaToken: r.mfa_token };
+      return { status: r.status, mfaToken: r.mfa_token };
     }
     const s = r as Session;
     // The session belongs to the user's region (a Google sign-up may be created elsewhere).
@@ -287,6 +287,46 @@ export class FoxLogin {
     this.mfaHosts.delete(input.mfaToken);
     await this.save(s.user, s, host);
     return s.user;
+  }
+
+  /**
+   * Starts two-factor setup: returns the secret and an `otpauth://` URL to show as a QR code.
+   * For the signed-in user, or with `mfaToken` from `mfa_setup_required` during a sign-in in an
+   * application that requires 2FA. Not active until `enableTotp`.
+   */
+  async setupTotp(input: { mfaToken?: string } = {}): Promise<{ secret: string; otpauthUrl: string }> {
+    const r = await this.mfaCall<{ secret: string; otpauth_url: string }>("/v1/client/mfa/totp/setup", {}, input.mfaToken);
+    return { secret: r.secret, otpauthUrl: r.otpauth_url };
+  }
+
+  /**
+   * Turns 2FA on with the first code from the authenticator app. Returns the one-time recovery
+   * codes (empty when the application turned them off) — show them once. With `mfaToken` the
+   * waiting sign-in finishes too and `user` is the signed-in user.
+   */
+  async enableTotp(input: { code: string; mfaToken?: string }): Promise<{ recoveryCodes: string[]; user: User | null }> {
+    const r = await this.mfaCall<{ recovery_codes: string[] } & Partial<Session>>("/v1/client/mfa/totp/enable", { code: input.code }, input.mfaToken);
+    let user: User | null = null;
+    if (input.mfaToken && r.user && r.access_token) {
+      const host = this.mfaHosts.get(input.mfaToken) ?? this.baseUrl;
+      this.mfaHosts.delete(input.mfaToken);
+      await this.save(r.user, r as Session, host);
+      user = r.user;
+    }
+    return { recoveryCodes: r.recovery_codes ?? [], user };
+  }
+
+  /** Turns 2FA off for the signed-in user; needs a current code (or a recovery code). */
+  async disableTotp(input: { code: string }): Promise<void> {
+    await this.mfaCall<void>("/v1/client/mfa/totp/disable", { code: input.code });
+  }
+
+  /** A 2FA call with the access token, or (during a sign-in) with the setup `mfaToken`. */
+  private async mfaCall<T>(path: string, body: Record<string, unknown>, mfaToken?: string): Promise<T> {
+    if (mfaToken) return this.post<T>(path, { ...body, mfa_token: mfaToken }, this.mfaHosts.get(mfaToken) ?? this.baseUrl);
+    const token = await this.getToken();
+    if (!token) throw new FoxLoginError({ status: 401, code: "signed_out", message: "Sign in first.", retryable: false });
+    return request<T>(this.fetchImpl, `${await this.sessionHost()}${path}`, { method: "POST", headers: { "x-fox-publishable-key": this.key, authorization: `Bearer ${token}` }, body });
   }
 
   /** Emails a sign-in code. Always resolves to `{status: "code_sent"}`. */
@@ -376,11 +416,12 @@ export class FoxLogin {
   /**
    * Call on the page Google sign-in returns to (with its URL, by default `location.href`).
    * Resolves to `null` when the URL is not a Fox Login return; otherwise signs in
-   * (`signed_in` / `mfa_required`), or asks for the user's country first
-   * (`country_required` + `ticket`, then call `completeGoogleSignUp`). Throws `FoxLoginError`
-   * with the code from `fox_error` when the sign-in did not finish.
+   * (`signed_in` / `mfa_required` / `mfa_setup_required`), or, for a new user, asks first:
+   * `country_required` (the country) or `profile_required` (the application's required fields
+   * in `fields`, plus the country when `country` is null). Then call `completeGoogleSignUp`.
+   * Throws `FoxLoginError` with the code from `fox_error` when the sign-in did not finish.
    */
-  async handleRedirect(url: string = globalThis.location?.href ?? ""): Promise<SignInResult | { status: "country_required"; ticket: string } | null> {
+  async handleRedirect(url: string = globalThis.location?.href ?? ""): Promise<SignInResult | { status: "country_required"; ticket: string } | GoogleProfileRequired | null> {
     const u = new URL(url);
     const q = u.searchParams;
     if (!q.has("fox_code") && !q.has("fox_status") && !q.has("fox_error")) return null;
@@ -397,13 +438,25 @@ export class FoxLogin {
     const err = q.get("fox_error");
     if (err) throw new FoxLoginError({ status: 400, code: err, message: `Google sign-in did not finish (${err}).`, retryable: err !== "access_denied" });
     if (q.get("fox_status") === "country_required") return { status: "country_required", ticket: q.get("fox_ticket") ?? "" };
+    if (q.get("fox_status") === "profile_required") {
+      return { status: "profile_required", ticket: q.get("fox_ticket") ?? "", fields: (q.get("fox_fields") ?? "").split(",").filter(Boolean), country: q.get("fox_country") };
+    }
     // The code was issued by the user's region (`fox_region`), which may not be the entry one.
     const region = q.get("fox_region");
     return this.completeSignIn("/v1/client/oauth/token", { code: q.get("fox_code") }, region ? await this.hostOf(region) : this.baseUrl);
   }
 
-  /** New Google user: creates the account in the chosen country and signs in. */
-  completeGoogleSignUp(input: { ticket: string; country: string }): Promise<SignInResult> {
+  /**
+   * New Google user: creates the account and signs in. `country` is needed unless the redirect
+   * carried one; `profile` holds the required fields from `profile_required` (and optional
+   * ones). Field errors (`missing_field`, `invalid_field`, `field_taken`) can be fixed and sent
+   * again with the same ticket.
+   */
+  async completeGoogleSignUp(input: { ticket: string; country?: string; profile?: Record<string, unknown> }): Promise<SignInResult> {
+    const phone = input.profile?.phone;
+    if (typeof phone === "string" && phone.trim() && !normalizePhone(phone)) {
+      throw new FoxLoginError({ status: 0, code: "invalid_field", message: "phone: an international number such as +905321234567.", details: { field: "phone" } });
+    }
     return this.completeSignIn("/v1/client/oauth/complete", input);
   }
 
