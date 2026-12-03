@@ -175,3 +175,20 @@ test("google: start URL, redirect handling with state check, country step", asyn
   await assert.rejects(fox.handleRedirect("https://a.example/cb?fox_error=access_denied"), (e) => e.code === "access_denied");
   assert.equal((await fox.getAppConfig()).sign_in.email_code, false);
 });
+
+test("profile: read and update with the access token", async () => {
+  const f = mockFetch({
+    "/v1/client/sign_in": { body: { user, ...pair(1) } },
+    "/v1/client/profile": (c) => (c.init.method === "PATCH" ? { body: { ...user, name: c.body.name, profile: c.body.profile } } : { body: { ...user, profile: { username: "a" } } }),
+  });
+  const fox = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f });
+  await assert.rejects(fox.getProfile(), (e) => e.code === "signed_out");
+  await fox.signIn({ email: "a@b.com", password: "pw" });
+  assert.equal((await fox.getProfile()).profile.username, "a");
+  const u = await fox.updateProfile({ name: "Ece", profile: { username: "ece" } });
+  assert.equal(u.name, "Ece");
+  assert.equal(fox.user.profile.username, "ece");
+  const call = f.calls.at(-1);
+  assert.equal(call.init.method, "PATCH");
+  assert.equal(call.init.headers.authorization, "Bearer at1");
+});

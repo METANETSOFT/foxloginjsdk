@@ -316,6 +316,35 @@ export class FoxLogin {
     return this.completeSignIn("/v1/client/oauth/complete", input);
   }
 
+  /** The signed-in user, fresh from the server, with their profile. */
+  async getProfile(): Promise<User> {
+    const token = await this.getToken();
+    if (!token) throw new FoxLoginError({ status: 401, code: "signed_out", message: "Sign in first.", retryable: false });
+    const u = await request<User>(this.fetchImpl, `${this.baseUrl}/v1/client/profile`, { method: "GET", headers: { authorization: `Bearer ${token}` } });
+    await this.updateStoredUser(u);
+    return u;
+  }
+
+  /**
+   * The signed-in user changes their own details: `name` and the application's user fields
+   * marked "user can edit". `null` (or "") removes a value unless the field is required.
+   * Errors: field_not_editable, missing_field, invalid_field, field_taken (see `details.field`).
+   */
+  async updateProfile(input: { name?: string | null; profile?: Record<string, unknown> }): Promise<User> {
+    const token = await this.getToken();
+    if (!token) throw new FoxLoginError({ status: 401, code: "signed_out", message: "Sign in first.", retryable: false });
+    const u = await request<User>(this.fetchImpl, `${this.baseUrl}/v1/client/profile`, { method: "PATCH", headers: { authorization: `Bearer ${token}` }, body: input });
+    await this.updateStoredUser(u);
+    return u;
+  }
+
+  private async updateStoredUser(u: User): Promise<void> {
+    if (!this.session) return;
+    this.session = { ...this.session, user: u };
+    await this.storage.set(this.storageKey, JSON.stringify(this.session));
+    this.emit();
+  }
+
   /** Ends the session on the server and locally. */
   async signOut(): Promise<void> {
     await this.loaded;

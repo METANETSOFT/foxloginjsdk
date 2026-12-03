@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0 — 2026-12-03
+
+- `getProfile()` and `updateProfile({ name, profile })`: the signed-in user reads and changes
+  their own details (only fields the application marks "user can edit").
+
 ## 0.4.0 — 2026-12-03
 
 - Google sign-in: `googleSignInUrl`, `signInWithGoogle` (keeps a random state),

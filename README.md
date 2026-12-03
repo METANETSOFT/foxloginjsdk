@@ -62,6 +62,13 @@ const app = await fox.getAppConfig();     // sign-in methods and user fields of 
 await fox.signUp({ email, password, country: "TR", name, profile: { username: "ayse", plan: "pro" } });
 ```
 
+### Users edit their profile
+
+```ts
+const me = await fox.getProfile();
+await fox.updateProfile({ name: "Ece", profile: { username: "ece" } }); // only "user can edit" fields
+```
+
 ## On your server: check tokens and manage users
 
 ```ts
