@@ -1,6 +1,6 @@
 {
   "name": "foxlogin",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Fox Login SDK for browsers and Node.js: sign-up, sign-in, sessions, token verification and the Management API. User data stays in its own region (EU, TR).",
   "license": "MIT",
   "author": "METANETSOFT",

@@ -81,6 +81,14 @@ if (r?.status === "country_required") {
 Whether Google shows Fox Login's app or your own Google app is set in the dashboard; the code
 is the same in both cases.
 
+### Sign in with an SMS code
+
+```ts
+// Dashboard › Login settings › SMS. Users need a phone number in their profile.
+await fox.sendSmsCode({ phone: "+905321234567" });
+const r = await fox.signInWithSms({ phone: "+905321234567", code });
+```
+
 ### Only some countries (IP check)
 
 ```ts

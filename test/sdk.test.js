@@ -280,3 +280,18 @@ test("checkIp reads the IP country decision", async () => {
   assert.deepEqual(await fox.checkIp(), { country: "US", signUpAllowed: false, signInAllowed: true, ipCheck: true });
   assert.equal(f.calls[0].init.method, "GET");
 });
+
+test("SMS sign-in: locate by phone, send, verify", async () => {
+  const f = mockFetch({
+    "/v1/client/locate": (c) => ({ body: c.body.phone === "+905321234567" ? { region: "TR", host: "https://tr.auth.foxlogin.app" } : {} }),
+    "/v1/client/sign_in/sms": { status: 202, body: { status: "code_sent" } },
+    "/v1/client/sign_in/sms/verify": (c) => ({ body: c.body.code === "123456" ? { user: { ...user, region: "TR" }, ...pair(3) } : {} }),
+  });
+  const fox = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f });
+  await assert.rejects(fox.sendSmsCode({ phone: "0532" }), (e) => e.code === "invalid_field");
+  assert.deepEqual(await fox.sendSmsCode({ phone: "+90 532 123 45 67" }), { status: "code_sent" });
+  assert.ok(f.calls.find((c) => c.path === "/v1/client/sign_in/sms").url.startsWith("https://tr.auth.foxlogin.app"));
+  const r = await fox.signInWithSms({ phone: "+905321234567", code: "123456" });
+  assert.equal(r.status, "signed_in");
+  assert.equal(await fox.getToken(), "at3");
+});

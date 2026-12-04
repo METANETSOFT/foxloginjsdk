@@ -145,6 +145,23 @@ export class FoxLogin {
    * The region host where this address signs in (asks Fox Login once per address and caches
    * it). Fox Login answers without telling whether the address has an account.
    */
+  /** The region host of the user with this phone number (SMS sign-in). */
+  private async hostForPhone(phone: string): Promise<string> {
+    const k = `phone:${normalizePhone(phone) ?? phone.trim()}`;
+    const known = this.emailHosts.get(k);
+    if (known) return known;
+    let r: { region: string; host: string };
+    try {
+      r = await this.post<{ region: string; host: string }>("/v1/client/locate", { phone });
+    } catch (e) {
+      if (e instanceof FoxLoginError && (e.code === "rate_limited" || e.code === "invalid_publishable_key")) throw e;
+      return this.baseUrl;
+    }
+    const host = this.hostOverrides[r.region.toUpperCase()] ?? r.host.replace(/\/$/, "");
+    this.emailHosts.set(k, host);
+    return host;
+  }
+
   private async hostForEmail(email: string): Promise<string> {
     const k = email.trim().toLowerCase();
     const known = this.emailHosts.get(k);
@@ -342,6 +359,23 @@ export class FoxLogin {
     const token = await this.getToken();
     if (!token) throw new FoxLoginError({ status: 401, code: "signed_out", message: "Sign in first.", retryable: false });
     return request<T>(this.fetchImpl, `${await this.sessionHost()}${path}`, { method: "POST", headers: { "x-fox-publishable-key": this.key, authorization: `Bearer ${token}` }, body });
+  }
+
+  /**
+   * SMS sign-in, step 1: sends a 6-digit code to the user with this phone number (international
+   * format, e.g. "+905321234567"). Always resolves to `{status: "code_sent"}`, also when no
+   * account has the number. Needs SMS sign-in turned on for the application.
+   */
+  async sendSmsCode(input: { phone: string }): Promise<{ status: "code_sent" }> {
+    const phone = normalizePhone(input.phone);
+    if (!phone) throw new FoxLoginError({ status: 0, code: "invalid_field", message: "phone: an international number such as +905321234567.", details: { field: "phone" } });
+    return this.post("/v1/client/sign_in/sms", { phone }, await this.hostForPhone(phone));
+  }
+
+  /** SMS sign-in, step 2: the code from the SMS signs the user in (or asks for 2FA). */
+  async signInWithSms(input: { phone: string; code: string }): Promise<SignInResult> {
+    const phone = normalizePhone(input.phone) ?? input.phone;
+    return this.completeSignIn("/v1/client/sign_in/sms/verify", { phone, code: input.code }, await this.hostForPhone(phone));
   }
 
   /** Emails a sign-in code. Always resolves to `{status: "code_sent"}`. */

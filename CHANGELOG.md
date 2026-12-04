@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.0 — 2026-12-04
+
+- `sendSmsCode({ phone })` and `signInWithSms({ phone, code })`: passwordless sign-in with an SMS
+  code, sent to the region of the user with that phone number.
+
 ## 0.8.0 — 2026-12-04
 
 - `checkIp()`: the visitor's IP country and whether the application allows sign-up and
