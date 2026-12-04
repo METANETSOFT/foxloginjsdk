@@ -273,3 +273,10 @@ test("google: profile_required carries the fields; completeGoogleSignUp sends th
   const s = await fox.completeGoogleSignUp({ ticket: "fxc_2", profile: { username: "ada", phone: "+905321112233" } });
   assert.equal(s.user.profile.username, "ada");
 });
+
+test("checkIp reads the IP country decision", async () => {
+  const f = mockFetch({ "/v1/client/ip": { body: { country: "US", sign_up_allowed: false, sign_in_allowed: true, ip_check: true } } });
+  const fox = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f });
+  assert.deepEqual(await fox.checkIp(), { country: "US", signUpAllowed: false, signInAllowed: true, ipCheck: true });
+  assert.equal(f.calls[0].init.method, "GET");
+});

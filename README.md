@@ -81,6 +81,15 @@ if (r?.status === "country_required") {
 Whether Google shows Fox Login's app or your own Google app is set in the dashboard; the code
 is the same in both cases.
 
+### Only some countries (IP check)
+
+```ts
+// Dashboard › Login settings › General: "Only listed countries" + IP check (sign-up, sign-in).
+const ip = await fox.checkIp(); // { country: "US", signUpAllowed: false, signInAllowed: true, ipCheck: true }
+if (!ip.signUpAllowed) showMessage("Sign-up is not available in your country.");
+// The server refuses anyway with FoxLoginError code "ip_country_not_allowed" (403).
+```
+
 ### Two-factor authentication
 
 ```ts

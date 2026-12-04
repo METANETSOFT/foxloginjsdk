@@ -239,6 +239,21 @@ export class FoxLogin {
   }
 
   /**
+   * The visitor's IP country and whether the application lets them sign up / sign in from
+   * there (dashboard: Login settings › General › only listed countries + IP check). Use it to
+   * explain before the form; the server enforces it anyway (`ip_country_not_allowed`).
+   * `country` is null when unknown.
+   */
+  checkIp(): Promise<{ country: string | null; signUpAllowed: boolean; signInAllowed: boolean; ipCheck: boolean }> {
+    return request<{ country: string | null; sign_up_allowed: boolean; sign_in_allowed: boolean; ip_check: boolean }>(this.fetchImpl, `${this.baseUrl}/v1/client/ip`, { method: "GET", headers: { "x-fox-publishable-key": this.key } }).then((r) => ({
+      country: r.country,
+      signUpAllowed: r.sign_up_allowed,
+      signInAllowed: r.sign_in_allowed,
+      ipCheck: r.ip_check,
+    }));
+  }
+
+  /**
    * Is this username or phone number valid and still free in the application (all regions)?
    * Use it while the user types in a sign-up or profile form. Email addresses can't be checked
    * (that would reveal which addresses have accounts).

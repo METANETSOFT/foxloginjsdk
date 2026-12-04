@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.0 — 2026-12-04
+
+- `checkIp()`: the visitor's IP country and whether the application allows sign-up and
+  sign-in from there (only-listed-countries applications with the IP check on). The server
+  refuses with `ip_country_not_allowed` (403).
+
 ## 0.7.0 — 2026-12-04
 
 - Two-factor: `setupTotp()`, `enableTotp({ code })`, `disableTotp({ code })`. Sign-in can
