@@ -1,5 +1,5 @@
 import { FoxLoginError, request } from "./errors.js";
-import type { GoogleProfileRequired, InvitationInfo, MfaFactor, MfaRequired, Passkey, PasskeyChallenge, Session, SignInResult, SocialProvider, StepUpResult, TokenPair, User } from "./types.js";
+import type { GoogleProfileRequired, InvitationInfo, MfaRequired, Passkey, PasskeyChallenge, Session, SignInResult, SocialProvider, StepUpResult, TokenPair, User } from "./types.js";
 import { isValidEmail, normalizePhone } from "./validate.js";
 
 /** Where the session (refresh token and user) is kept between page loads. */
