@@ -81,6 +81,98 @@ if (r?.status === "country_required") {
 Whether Google shows Fox Login's app or your own Google app is set in the dashboard; the code
 is the same in both cases.
 
+### Microsoft, GitHub and Apple
+
+```ts
+// Turn the provider on first (dashboard, or FoxLoginAdmin.providers.update).
+fox.signInWithProvider({ provider: "github", redirectUri: "https://your.app/auth/callback" });
+// The callback page is the same as for Google: await fox.handleRedirect()
+```
+
+### Magic link
+
+```ts
+await fox.sendMagicLink({ email, redirectUri: "https://your.app/auth/callback" }); // { status: "link_sent" }
+// On the callback page (also when the link opens on another device):
+const r = await fox.handleRedirect();
+```
+
+### Passkeys
+
+```ts
+// Signed in: add a passkey (the browser shows its prompt).
+await fox.registerPasskey({ name: "MacBook" });
+const passkeys = await fox.listPasskeys();
+await fox.renamePasskey({ id: passkeys[0].id, name: "Work laptop" });
+await fox.deletePasskey({ id: passkeys[0].id });
+
+// Sign in with a passkey: no email, no password.
+const r = await fox.signInWithPasskey();
+
+// A passkey as the second step after a password:
+const step = await fox.signIn({ email, password });
+if (step.status === "mfa_required" && step.factors?.includes("passkey")) {
+  await fox.verifyMfaWithPasskey({ mfaToken: step.mfaToken });
+}
+```
+
+Passkeys need the application's passkey settings (dashboard › Login settings) and a browser
+with WebAuthn; elsewhere these calls throw `passkeys_unsupported`. Without a browser, use the
+pairs `startPasskeySignIn` / `finishPasskeySignIn` (and `…Registration`, `…Mfa`) and pass the
+credential JSON yourself.
+
+### Hosted sign-in pages
+
+Fox Login can serve the sign-in, sign-up and reset pages for you.
+
+```ts
+// Sends the browser to the hosted page with a random state and a PKCE challenge (S256).
+await fox.signInWithHostedPage({ redirectUri: "https://your.app/auth/callback" });
+
+// On https://your.app/auth/callback: checks the state, then exchanges the one-time code
+// on the region the user is stored in.
+const r = await fox.handleHostedRedirect(); // null when the URL has no code
+
+// Sign out through the hosted page:
+location.assign(await fox.hostedSignOutUrl({ redirectUri: "https://your.app/" }));
+```
+
+Outside a browser, build the URL with `createPkce()` and `hostedSignInUrl(…)`, compare `state`
+yourself and call `exchangeHostedCode({ code, codeVerifier, redirectUri, region })`.
+
+### Sign-up in steps
+
+```ts
+await fox.startSignUp({ email, country: "TR" });          // emails a code; no account yet
+await fox.checkSignUpCode({ email, code });                // optional: confirm before the password
+await fox.completeSignUp({ email, code, password, name }); // creates the account, signed in
+```
+
+### Invitations
+
+```ts
+// The emailed link opens your page with ?fox_invitation=<token>.
+const inv = await fox.lookupInvitation({ token });  // who is invited, by whom, fields to fill in
+await fox.acceptInvitation({ token, password });    // creates the account, signed in
+```
+
+### Password reset by link
+
+```ts
+// Application setting password_reset.method = "link": the email links to your reset page.
+await fox.startPasswordReset({ email, redirectUrl: "https://your.app/reset" }); // { status: "link_sent" }
+// On https://your.app/reset?reset_token=…
+await fox.checkPasswordResetLink({ token });               // throws invalid_reset_token when expired
+await fox.confirmPasswordResetLink({ token, password });   // signed in
+```
+
+### Confirm it is still the user (step-up)
+
+```ts
+await fox.stepUp({ password });      // or { code } from the authenticator app
+const token = await fox.getToken();  // carries a fresh auth_time
+```
+
 ### Sign in with an SMS code
 
 ```ts
@@ -116,6 +208,16 @@ if (r.status === "mfa_setup_required") {
 ```
 
 `recoveryCodes` is empty when the application turned recovery codes off.
+
+A phone can be the second factor too (application setting `mfa.sms`):
+
+```ts
+await fox.setupSmsMfa({ phone: "+905321234567" });   // sends a code
+await fox.enableSmsMfa({ code });
+// At sign-in, when r.factors includes "sms":
+await fox.sendMfaSmsCode({ mfaToken: r.mfaToken });
+await fox.verifyMfa({ mfaToken: r.mfaToken, code, factor: "sms" });
+```
 
 ### Sign-up fields
 
@@ -156,8 +258,33 @@ const app = await org.applications.create({ name: "Anka Market", region: "TR" })
 
 Keep both keys on your server. Never ship them to a browser or app.
 
-`verifyToken` accepts only EdDSA (Ed25519) tokens issued by `https://api.foxlogin.app`, caches
-the public keys for an hour and refetches them when it sees a new key id.
+`verifyToken` accepts tokens issued by `https://api.foxlogin.app` and signed with EdDSA
+(Ed25519) or ML-DSA-44 (the post-quantum algorithm an application can choose with `token_alg`).
+It picks the public key by the token's `kid`, refuses a token whose `alg` is not that key's
+algorithm, caches the keys for an hour and fetches them again when it sees a new key id.
+
+The claims also say how the user authenticated: `amr` (for example `["pwd", "totp", "mfa"]`),
+`auth_time`, `mfa`, `mfa_time`, and `email` / `email_verified` when the application puts them
+in the token. Before a sensitive action:
+
+```ts
+import { requireFreshAuth } from "foxlogin/server";
+
+requireFreshAuth(claims, { maxAge: 300 });            // signed in or stepped up in the last 5 minutes
+requireFreshAuth(claims, { mfa: true, mfaMaxAge: 300 }); // and a second factor
+// Throws FoxLoginError "step_up_required" (403): the client calls fox.stepUp(…) and retries.
+```
+
+More of the Management API:
+
+```ts
+const { data, not_found } = await fox.users.batch("app_…", ["usr_tr_312", "usr_eu_9a41c2"]);
+await fox.invitations.create("app_…", { email: "deniz@example.com", country: "TR", redirectUrl: "https://your.app/auth/callback" });
+await fox.invitations.bulk("app_…", { emails: ["a@example.com", "b@example.com"], country: "TR" });
+await fox.invitations.revoke("app_…", "inv_tr_…");
+await fox.providers.update("app_…", "github", { enabled: true, credentials: { clientId: "…", clientSecret: process.env.GITHUB_CLIENT_SECRET! } });
+await fox.users.deletePasskey("app_…", "usr_…", "psk_…");
+```
 
 ## Errors
 

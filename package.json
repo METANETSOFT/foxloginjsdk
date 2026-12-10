@@ -1,28 +1,61 @@
 {
   "name": "foxlogin",
-  "version": "0.9.0",
+  "version": "0.10.0-beta.1",
   "description": "Fox Login SDK for browsers and Node.js: sign-up, sign-in, sessions, token verification and the Management API. User data stays in its own region (EU, TR).",
   "license": "MIT",
   "author": "METANETSOFT",
   "homepage": "https://foxlogin.app",
-  "repository": { "type": "git", "url": "git+https://github.com/METANETSOFT/foxloginjsdk.git" },
-  "bugs": { "url": "https://github.com/METANETSOFT/foxloginjsdk/issues" },
-  "keywords": ["auth", "authentication", "login", "jwt", "data-residency", "kvkk", "gdpr", "foxlogin"],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/METANETSOFT/foxloginjsdk.git"
+  },
+  "bugs": {
+    "url": "https://github.com/METANETSOFT/foxloginjsdk/issues"
+  },
+  "keywords": [
+    "auth",
+    "authentication",
+    "login",
+    "jwt",
+    "data-residency",
+    "kvkk",
+    "gdpr",
+    "foxlogin"
+  ],
   "type": "module",
-  "engines": { "node": ">=20" },
+  "engines": {
+    "node": ">=20"
+  },
   "sideEffects": false,
-  "files": ["dist", "README.md", "LICENSE", "CHANGELOG.md"],
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
-    "./server": { "types": "./dist/server.d.ts", "import": "./dist/server.js" }
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./server": {
+      "types": "./dist/server.d.ts",
+      "import": "./dist/server.js"
+    }
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test test/sdk.test.js",
+    "test": "npm run build && node --test test/sdk.test.js test/v010.test.js",
     "prepublishOnly": "npm test"
   },
-  "dependencies": { "jose": "^6.1.0" },
-  "devDependencies": { "typescript": "^5.9.0", "@types/node": "^22.0.0" }
+  "dependencies": {
+    "@noble/post-quantum": "^0.8.0",
+    "jose": "^6.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.0"
+  }
 }

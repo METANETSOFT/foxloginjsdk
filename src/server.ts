@@ -1,37 +1,169 @@
-import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
+import { importJWK, jwtVerify, type JWTVerifyGetKey } from "jose";
+import { ml_dsa44 } from "@noble/post-quantum/ml-dsa.js";
 import { FoxLoginError, request } from "./errors.js";
-import type { SessionClaims, User } from "./types.js";
+import type { Labels, Passkey, Provider, SessionClaims, SocialProvider, User, UserInvitation } from "./types.js";
 
 export { FoxLoginError } from "./errors.js";
-export type { SessionClaims, User, Region } from "./types.js";
+export type { SessionClaims, User, Region, Passkey, Provider, SocialProvider, UserInvitation, Labels } from "./types.js";
 
 export const ISSUER = "https://api.foxlogin.app";
 const DEFAULT_JWKS = `${ISSUER}/.well-known/jwks.json`;
+const JWKS_TTL_MS = 60 * 60 * 1000;
+const JWKS_COOLDOWN_MS = 30_000;
+const LEEWAY_S = 60;
+/** ML-DSA-44 sizes (FIPS 204): public key and signature, in bytes. */
+const ML_DSA_44_PUB = 1312;
+const ML_DSA_44_SIG = 2420;
 
-const jwksCache = new Map<string, JWTVerifyGetKey>();
+/** The signature algorithms `verifyToken` accepts. */
+export type TokenAlg = "EdDSA" | "ML-DSA-44";
+
+/**
+ * A public key of the Fox Login key set: Ed25519 (`kty: "OKP"`, `crv`, `x`) or ML-DSA-44
+ * (`kty: "AKP"`, `pub`; RFC 9964).
+ */
+export interface FoxJwk {
+  kty: string;
+  kid?: string;
+  alg?: string;
+  use?: string;
+  crv?: string;
+  x?: string;
+  pub?: string;
+  [k: string]: unknown;
+}
+
+const jwksCache = new Map<string, { keys: FoxJwk[]; fetchedAt: number }>();
 
 export interface VerifyOptions {
   /** Default https://api.foxlogin.app/.well-known/jwks.json */
   jwksUrl?: string;
   /** Reject tokens of other applications. */
   applicationId?: string;
-  /** Inject a key set (tests, offline). */
+  /** Inject a key set as JSON (tests, offline). Works for EdDSA and ML-DSA-44 keys. */
+  jwks?: { keys: FoxJwk[] };
+  /** Inject a jose key resolver (tests, offline). EdDSA tokens only; prefer `jwks`. */
   keys?: JWTVerifyGetKey;
+  /** For fetching the key set. Default: the global `fetch`. */
+  fetch?: typeof fetch;
+}
+
+function invalid(message: string): FoxLoginError {
+  return new FoxLoginError({ status: 401, code: "invalid_token", message });
+}
+
+function b64urlBytes(s: string): Uint8Array {
+  if (!/^[A-Za-z0-9_-]*$/.test(s)) throw invalid("The token is not base64url.");
+  const bin = atob(s.replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+
+function jsonPart(s: string, what: string): Record<string, unknown> {
+  let v: unknown;
+  try {
+    v = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(b64urlBytes(s)));
+  } catch {
+    throw invalid(`The token ${what} is not JSON.`);
+  }
+  if (!v || typeof v !== "object" || Array.isArray(v)) throw invalid(`The token ${what} is not a JSON object.`);
+  return v as Record<string, unknown>;
+}
+
+async function fetchJwks(url: string, fetchImpl: typeof fetch): Promise<FoxJwk[]> {
+  let body: unknown;
+  try {
+    const res = await fetchImpl(url, { headers: { accept: "application/json" } });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    body = await res.json();
+  } catch (e) {
+    throw invalid(`Could not load the Fox Login public keys: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  const keys = (body as { keys?: unknown })?.keys;
+  if (!Array.isArray(keys)) throw invalid("The Fox Login key set has no keys.");
+  const list = keys.filter((k): k is FoxJwk => Boolean(k) && typeof k === "object");
+  jwksCache.set(url, { keys: list, fetchedAt: Date.now() });
+  return list;
+}
+
+/** The key the token names: from the cache, refetching once when the `kid` is new. */
+async function findKey(kid: string, opts: VerifyOptions): Promise<FoxJwk> {
+  if (opts.jwks) {
+    const k = opts.jwks.keys.find((j) => j.kid === kid);
+    if (!k) throw invalid("The token names a key that is not in the key set.");
+    return k;
+  }
+  const url = opts.jwksUrl ?? DEFAULT_JWKS;
+  const fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
+  let cached = jwksCache.get(url);
+  if (!cached || Date.now() - cached.fetchedAt > JWKS_TTL_MS) cached = { keys: await fetchJwks(url, fetchImpl), fetchedAt: Date.now() };
+  let k = cached.keys.find((j) => j.kid === kid);
+  if (!k && Date.now() - cached.fetchedAt > JWKS_COOLDOWN_MS) k = (await fetchJwks(url, fetchImpl)).find((j) => j.kid === kid);
+  if (!k) throw invalid("The token names a key that Fox Login does not publish.");
+  return k;
+}
+
+/** The algorithm a published key verifies, after checking the key has that algorithm's shape. */
+function algOfKey(k: FoxJwk): TokenAlg {
+  if (k.use !== undefined && k.use !== "sig") throw invalid("The key is not a signing key.");
+  if (k.kty === "OKP" && k.crv === "Ed25519" && typeof k.x === "string" && (k.alg === undefined || k.alg === "EdDSA" || k.alg === "Ed25519")) return "EdDSA";
+  if (k.kty === "AKP" && k.alg === "ML-DSA-44" && typeof k.pub === "string") return "ML-DSA-44";
+  throw invalid("The key's type and algorithm are not supported.");
+}
+
+/** exp (60 s leeway), nbf, iss and sub, exactly as for EdDSA tokens. */
+function checkClaims(p: Record<string, unknown>): void {
+  const now = Math.floor(Date.now() / 1000);
+  if (p.iss !== ISSUER) throw invalid("The token was not issued by Fox Login.");
+  if (typeof p.exp !== "number" || p.exp + LEEWAY_S < now) throw invalid("The token has expired.");
+  if (p.nbf !== undefined && (typeof p.nbf !== "number" || p.nbf - LEEWAY_S > now)) throw invalid("The token is not valid yet.");
+  if (typeof p.sub !== "string" || !p.sub) throw invalid("The token has no subject.");
 }
 
 /**
  * Verifies a session token on your backend without calling Fox Login for every request.
- * EdDSA (Ed25519) only; checks issuer, expiry (60 s leeway) and optionally the application.
+ *
+ * The key is chosen by the token's `kid` from the Fox Login key set (cached for an hour,
+ * fetched again once for an unknown `kid`), and the token is refused unless its `alg` is the
+ * algorithm that key was published with: EdDSA (Ed25519), or ML-DSA-44 (FIPS 204, RFC 9964)
+ * for applications whose `token_alg` says so. A token cannot choose its own algorithm;
+ * `none`, HS256, RS256 and everything else is refused. Then issuer, expiry (60 s leeway) and
+ * optionally the application are checked.
  */
 export async function verifyToken(token: string, opts: VerifyOptions = {}): Promise<SessionClaims> {
-  const url = opts.jwksUrl ?? DEFAULT_JWKS;
-  let keys = opts.keys ?? jwksCache.get(url);
-  if (!keys) {
-    keys = createRemoteJWKSet(new URL(url), { cacheMaxAge: 60 * 60 * 1000, cooldownDuration: 30_000 });
-    jwksCache.set(url, keys);
-  }
   try {
-    const { payload } = await jwtVerify(token, keys, { algorithms: ["EdDSA", "Ed25519"], issuer: ISSUER, clockTolerance: 60 });
+    if (typeof token !== "string") throw invalid("The token is not a string.");
+    const parts = token.split(".");
+    if (parts.length !== 3) throw invalid("The token is not a signed JWT.");
+    const [h, p, sig] = parts as [string, string, string];
+    const header = jsonPart(h, "header");
+    const alg = header.alg;
+    if (alg !== "EdDSA" && alg !== "Ed25519" && alg !== "ML-DSA-44") throw invalid("The token's algorithm is not accepted (EdDSA or ML-DSA-44 only).");
+    if (header.crit !== undefined || header.b64 !== undefined) throw invalid("The token uses an extension that is not supported.");
+
+    let payload: Record<string, unknown>;
+    if (opts.keys && !opts.jwks) {
+      // A jose resolver was injected: jose picks the key. It cannot be asked for AKP keys here.
+      if (alg === "ML-DSA-44") throw invalid("ML-DSA-44 tokens need the `jwks` option (or the default key set), not `keys`.");
+      payload = (await jwtVerify(token, opts.keys, { algorithms: ["EdDSA", "Ed25519"], issuer: ISSUER, clockTolerance: LEEWAY_S })).payload;
+    } else {
+      if (typeof header.kid !== "string" || !header.kid) throw invalid("The token names no key (kid).");
+      const jwk = await findKey(header.kid, opts);
+      const keyAlg = algOfKey(jwk);
+      if ((alg === "Ed25519" ? "EdDSA" : alg) !== keyAlg) throw invalid("The token's algorithm is not the algorithm of its key.");
+      if (keyAlg === "EdDSA") {
+        const key = await importJWK({ kty: "OKP", crv: "Ed25519", x: jwk.x as string }, "EdDSA");
+        payload = (await jwtVerify(token, key, { algorithms: ["EdDSA", "Ed25519"], issuer: ISSUER, clockTolerance: LEEWAY_S })).payload;
+      } else {
+        const pub = b64urlBytes(jwk.pub as string);
+        const signature = b64urlBytes(sig);
+        if (pub.length !== ML_DSA_44_PUB) throw invalid("The ML-DSA-44 key has the wrong length.");
+        if (signature.length !== ML_DSA_44_SIG) throw invalid("The signature has the wrong length.");
+        // RFC 9964: pure ML-DSA, empty context, over `base64url(header).base64url(payload)`.
+        if (!ml_dsa44.verify(signature, new TextEncoder().encode(`${h}.${p}`), pub)) throw invalid("The signature does not verify.");
+        payload = jsonPart(p, "payload");
+      }
+    }
+    checkClaims(payload);
     const claims = payload as unknown as SessionClaims;
     if (opts.applicationId && claims.app !== opts.applicationId) {
       throw new FoxLoginError({ status: 401, code: "wrong_application", message: "The token belongs to another application." });
@@ -39,7 +171,37 @@ export async function verifyToken(token: string, opts: VerifyOptions = {}): Prom
     return claims;
   } catch (e) {
     if (e instanceof FoxLoginError) throw e;
-    throw new FoxLoginError({ status: 401, code: "invalid_token", message: e instanceof Error ? e.message : "Invalid token." });
+    throw invalid(e instanceof Error ? e.message : "Invalid token.");
+  }
+}
+
+/** How recently and how strongly the user authenticated, for a check before a sensitive action. */
+export interface FreshnessOptions {
+  /** The user must have authenticated (sign-in or `stepUp`) within this many seconds. */
+  maxAge?: number;
+  /** A second factor must have been passed in this session. */
+  mfa?: boolean;
+  /** With `mfa`: the second factor must have been passed within this many seconds. */
+  mfaMaxAge?: number;
+}
+
+/**
+ * Throws `FoxLoginError` (status 403, code `step_up_required`) unless the verified claims
+ * show a recent enough authentication. Ask the user to confirm with `fox.stepUp(…)` in the
+ * client and retry with the fresh token. Tokens without `auth_time` never pass `maxAge`.
+ */
+export function requireFreshAuth(claims: SessionClaims, opts: FreshnessOptions): void {
+  const now = Math.floor(Date.now() / 1000);
+  const need = (factor: "password" | "mfa", message: string) =>
+    new FoxLoginError({ status: 403, code: "step_up_required", message, details: { factor } });
+  if (opts.maxAge !== undefined && !(typeof claims.auth_time === "number" && now - claims.auth_time <= opts.maxAge)) {
+    throw need("password", "Confirm it is you to continue.");
+  }
+  if (opts.mfa || opts.mfaMaxAge !== undefined) {
+    if (claims.mfa !== true) throw need("mfa", "This action needs two-factor authentication.");
+    if (opts.mfaMaxAge !== undefined && !(typeof claims.mfa_time === "number" && now - claims.mfa_time <= opts.mfaMaxAge)) {
+      throw need("mfa", "Confirm your two-factor code to continue.");
+    }
   }
 }
 
@@ -54,6 +216,41 @@ export interface Application {
   country_restriction: { mode: "all" | "only_listed"; countries: string[] };
   publishable_key: string;
   created_at: string;
+  /** Signature algorithm of the application's session tokens. */
+  token_alg?: TokenAlg;
+  token?: { email_claims?: boolean };
+  password_reset?: { method: "code" | "link"; redirect_url?: string | null };
+  sign_up?: { mode: "public" | "invitation_only" };
+  passkeys?: { enabled: boolean; rp_id?: string; origins?: string[] };
+  hosted?: { display_name: string | null; logo_url: string | null; brand_color: string | null; theme: "light" | "dark" | "auto" };
+  redirect_urls?: string[];
+}
+
+/** Input of `invitations.create`. */
+export interface InvitationInput {
+  email: string;
+  /** ISO 3166-1 alpha-2. Decides the region that stores the invitation and the account. */
+  country: string;
+  name?: string;
+  profile?: Record<string, unknown>;
+  labels?: Labels;
+  /** One of the application's redirect URLs; the email links to it with `?fox_invitation=<token>`. */
+  redirectUrl?: string;
+  /** 1-30, default 7. */
+  expiresInDays?: number;
+  inviterName?: string;
+}
+
+/** Credentials of the application's own client at a provider. */
+export interface ProviderCredentials {
+  /** Google, Microsoft, GitHub. */
+  clientId?: string;
+  clientSecret?: string;
+  /** Apple: the Services ID, team ID, key ID and the text of the `.p8` key file. */
+  servicesId?: string;
+  teamId?: string;
+  keyId?: string;
+  privateKey?: string;
 }
 
 export interface AdminOptions {
@@ -129,5 +326,99 @@ export class FoxLoginAdmin {
       }),
     get: (appId: string, userId: string) =>
       this.call<User>("GET", `/applications/${encodeURIComponent(appId)}/users/${encodeURIComponent(userId)}`),
+    /**
+     * Up to 100 users by ID in one call, from every region, in the order asked. IDs that are
+     * not users of the application come back in `not_found`; when a region does not answer,
+     * `partial` is true and the region is in `regions_unavailable`.
+     */
+    batch: (appId: string, ids: string[]) =>
+      this.call<{ data: User[]; not_found: string[]; regions_unavailable: string[]; partial: boolean }>(
+        "POST",
+        `/applications/${encodeURIComponent(appId)}/users/batch`,
+        { ids },
+      ),
+    /** The user's passkeys, oldest first. No key material. */
+    listPasskeys: (appId: string, userId: string) =>
+      this.call<{ data: Passkey[] }>("GET", `/applications/${encodeURIComponent(appId)}/users/${encodeURIComponent(userId)}/passkeys`),
+    /** Removes one passkey of the user. Open sessions stay open. */
+    deletePasskey: (appId: string, userId: string, passkeyId: string) =>
+      this.call<void>("DELETE", `/applications/${encodeURIComponent(appId)}/users/${encodeURIComponent(userId)}/passkeys/${encodeURIComponent(passkeyId)}`),
+  };
+
+  /** End-user invitations: email a person a single-use link to become a user. */
+  readonly invitations = {
+    create: (appId: string, input: InvitationInput) =>
+      this.call<UserInvitation>("POST", `/applications/${encodeURIComponent(appId)}/invitations`, {
+        email: input.email,
+        country: input.country,
+        name: input.name,
+        profile: input.profile,
+        labels: input.labels,
+        redirect_url: input.redirectUrl,
+        expires_in_days: input.expiresInDays,
+        inviter_name: input.inviterName,
+      }),
+    /**
+     * Invites up to 50 addresses with the same settings. Each address succeeds or fails on
+     * its own: `data` has one entry per address with `status` `created` or `failed`.
+     */
+    bulk: (appId: string, input: { emails: string[]; country: string; labels?: Labels; redirectUrl?: string; expiresInDays?: number; inviterName?: string }) =>
+      this.call<{
+        data: { email: string; status: "created" | "failed"; invitation?: UserInvitation; error?: { code: string; message: string; details?: Record<string, unknown> } }[];
+        created: number;
+        failed: number;
+      }>("POST", `/applications/${encodeURIComponent(appId)}/invitations/bulk`, {
+        emails: input.emails,
+        country: input.country,
+        labels: input.labels,
+        redirect_url: input.redirectUrl,
+        expires_in_days: input.expiresInDays,
+        inviter_name: input.inviterName,
+      }),
+    /** Invitations from every region, newest first. */
+    list: (appId: string, query: { status?: UserInvitation["status"]; email?: string; limit?: number; cursor?: string } = {}) => {
+      const q = new URLSearchParams();
+      for (const [k, v] of Object.entries(query)) if (v !== undefined && v !== null) q.set(k, String(v));
+      const qs = q.toString();
+      return this.call<{
+        data: UserInvitation[];
+        next_cursor: string | null;
+        partial: boolean;
+        regions_unavailable: string[];
+        counts: { pending: number; accepted: number; revoked: number; expired: number };
+      }>("GET", `/applications/${encodeURIComponent(appId)}/invitations${qs ? `?${qs}` : ""}`);
+    },
+    get: (appId: string, invitationId: string) =>
+      this.call<UserInvitation>("GET", `/applications/${encodeURIComponent(appId)}/invitations/${encodeURIComponent(invitationId)}`),
+    /** The link stops working at once. An accepted invitation is `409 invitation_not_pending`. */
+    revoke: (appId: string, invitationId: string) =>
+      this.call<UserInvitation>("POST", `/applications/${encodeURIComponent(appId)}/invitations/${encodeURIComponent(invitationId)}/revoke`),
+    /** Emails a new token and starts the expiry period again. */
+    resend: (appId: string, invitationId: string) =>
+      this.call<UserInvitation>("POST", `/applications/${encodeURIComponent(appId)}/invitations/${encodeURIComponent(invitationId)}/resend`),
+  };
+
+  /** Social login providers of an application: Google, Microsoft, GitHub, Apple. */
+  readonly providers = {
+    list: (appId: string) => this.call<{ data: Provider[] }>("GET", `/applications/${encodeURIComponent(appId)}/providers`),
+    get: (appId: string, provider: SocialProvider) =>
+      this.call<Provider>("GET", `/applications/${encodeURIComponent(appId)}/providers/${encodeURIComponent(provider)}`),
+    /**
+     * Turns a provider on or off and stores the application's own client for it. Only the
+     * fields sent change. Secrets are stored encrypted and never returned.
+     */
+    update: (appId: string, provider: SocialProvider, input: { enabled?: boolean; mode?: "platform" | "custom"; credentials?: ProviderCredentials }) =>
+      this.call<Provider>("PUT", `/applications/${encodeURIComponent(appId)}/providers/${encodeURIComponent(provider)}`, {
+        enabled: input.enabled,
+        mode: input.mode,
+        credentials: input.credentials && {
+          client_id: input.credentials.clientId,
+          client_secret: input.credentials.clientSecret,
+          services_id: input.credentials.servicesId,
+          team_id: input.credentials.teamId,
+          key_id: input.credentials.keyId,
+          private_key: input.credentials.privateKey,
+        },
+      }),
   };
 }

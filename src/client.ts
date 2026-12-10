@@ -1,5 +1,5 @@
 import { FoxLoginError, request } from "./errors.js";
-import type { GoogleProfileRequired, MfaRequired, Session, SignInResult, TokenPair, User } from "./types.js";
+import type { GoogleProfileRequired, InvitationInfo, MfaFactor, MfaRequired, Passkey, PasskeyChallenge, Session, SignInResult, SocialProvider, StepUpResult, TokenPair, User } from "./types.js";
 import { isValidEmail, normalizePhone } from "./validate.js";
 
 /** Where the session (refresh token and user) is kept between page loads. */
@@ -44,6 +44,8 @@ interface Stored {
   refresh_token: string;
   access_token: string;
   expires_at: number;
+  /** Missing in sessions stored by SDK versions before 0.10. */
+  session_id?: string;
 }
 
 /** `pk_live_eu_…` → `eu`. */
@@ -66,6 +68,58 @@ export function regionFromPublishableKey(key: string): string {
  * ```
  */
 const STATE_KEY = "foxlogin:google_state";
+const HOSTED_KEY = "foxlogin:hosted";
+
+const b64url = (b: Uint8Array): string => btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+/**
+ * A PKCE pair for the hosted sign-in pages: keep `codeVerifier`, send `codeChallenge`
+ * (base64url of its SHA-256, method S256).
+ */
+export async function createPkce(): Promise<{ codeVerifier: string; codeChallenge: string }> {
+  const raw = new Uint8Array(32);
+  globalThis.crypto.getRandomValues(raw);
+  const codeVerifier = b64url(raw);
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(codeVerifier));
+  return { codeVerifier, codeChallenge: b64url(new Uint8Array(digest)) };
+}
+
+/** The hosted pages Fox Login serves for an application. */
+export type HostedPage = "sign-in" | "sign-up" | "reset-password";
+
+/** `prt_tr_…`, `fit_eu_…` → `TR`, `EU`; null when the token names no region. */
+function regionOfToken(token: string, prefix: string): string | null {
+  const m = new RegExp(`^${prefix}_([a-z]{2})_`).exec(token);
+  return m?.[1] ? m[1].toUpperCase() : null;
+}
+
+function unsupportedPasskeys(): FoxLoginError {
+  return new FoxLoginError({ status: 0, code: "passkeys_unsupported", message: "This browser does not support passkeys (WebAuthn).", retryable: false });
+}
+
+type WebAuthnJson = { parseCreationOptionsFromJSON?: (o: unknown) => unknown; parseRequestOptionsFromJSON?: (o: unknown) => unknown };
+
+/** Runs the browser's passkey prompt and returns the answer as JSON. */
+async function webauthn(kind: "create" | "get", options: { publicKey: Record<string, unknown> }): Promise<Record<string, unknown>> {
+  const pkc = (globalThis as { PublicKeyCredential?: WebAuthnJson }).PublicKeyCredential;
+  const creds = (globalThis as { navigator?: { credentials?: { create(o: unknown): Promise<unknown>; get(o: unknown): Promise<unknown> } } }).navigator?.credentials;
+  const parse = kind === "create" ? pkc?.parseCreationOptionsFromJSON : pkc?.parseRequestOptionsFromJSON;
+  if (!pkc || !creds || !parse) throw unsupportedPasskeys();
+  const publicKey = parse.call(pkc, options.publicKey);
+  let cred: unknown;
+  try {
+    cred = kind === "create" ? await creds.create({ publicKey }) : await creds.get({ publicKey });
+  } catch (cause) {
+    throw new FoxLoginError({ status: 0, code: "passkey_cancelled", message: `The passkey prompt did not finish: ${cause instanceof Error ? cause.message : String(cause)}`, retryable: true });
+  }
+  const c = cred as { toJSON?: () => Record<string, unknown> } | null;
+  if (!c?.toJSON) throw unsupportedPasskeys();
+  return c.toJSON();
+}
+
+function challenge(r: { passkey_token: string; options: { publicKey: Record<string, unknown> }; expires_in: number }): PasskeyChallenge {
+  return { passkeyToken: r.passkey_token, options: r.options, expiresIn: r.expires_in };
+}
 
 function randomState(): string {
   const b = new Uint8Array(16);
@@ -78,8 +132,13 @@ export interface AppConfig {
   id: string;
   name: string;
   region: string;
-  sign_in: { password: boolean; email_code: boolean };
-  providers: { google: { enabled: boolean } };
+  sign_in: { password: boolean; email_code: boolean; magic_link?: boolean };
+  /** `invitation_only`: hide the sign-up form; people join with `acceptInvitation`. */
+  sign_up?: { mode: "public" | "invitation_only" };
+  /** `link`: `startPasswordReset` emails a link to your reset page instead of a code. */
+  password_reset?: { method: "code" | "link" };
+  passkeys?: { enabled: boolean; rp_id?: string };
+  providers: { google: { enabled: boolean }; microsoft?: { enabled: boolean }; github?: { enabled: boolean }; apple?: { enabled: boolean } };
   user_fields: {
     fields: Record<string, FieldRule>;
     custom: { key: string; label: string; type: "text" | "number" | "date" | "boolean" | "select" | "url"; mode: FieldRule["mode"]; editable: boolean; options?: string[] }[];
@@ -193,7 +252,7 @@ export class FoxLogin {
   }
 
   private async save(user: User, t: TokenPair, host?: string): Promise<void> {
-    this.session = { host: host ?? this.session?.host, user, refresh_token: t.refresh_token, access_token: t.access_token, expires_at: Date.now() + t.expires_in * 1000 };
+    this.session = { host: host ?? this.session?.host, user, refresh_token: t.refresh_token, access_token: t.access_token, expires_at: Date.now() + t.expires_in * 1000, session_id: t.session_id ?? this.session?.session_id };
     await this.storage.set(this.storageKey, JSON.stringify(this.session));
     this.emit();
   }
@@ -234,7 +293,7 @@ export class FoxLogin {
     const r = await this.post<Session | MfaRequired>(path, body, host);
     if ("status" in r && (r.status === "mfa_required" || r.status === "mfa_setup_required")) {
       this.mfaHosts.set(r.mfa_token, host);
-      return { status: r.status, mfaToken: r.mfa_token };
+      return { status: r.status, mfaToken: r.mfa_token, ...(Array.isArray(r.factors) ? { factors: r.factors } : {}) };
     }
     const s = r as Session;
     // The session belongs to the user's region (a Google sign-up may be created elsewhere).
@@ -312,10 +371,13 @@ export class FoxLogin {
     return this.completeSignIn("/v1/client/sign_in", input, await this.hostForEmail(input.email));
   }
 
-  /** Second step when a sign-in returned `mfa_required`: a TOTP or recovery code. */
-  async verifyMfa(input: { mfaToken: string; code: string }): Promise<User> {
+  /**
+   * Second step when a sign-in returned `mfa_required`: a TOTP or recovery code, or, with
+   * `factor: "sms"`, the code `sendMfaSmsCode` sent to the user's phone.
+   */
+  async verifyMfa(input: { mfaToken: string; code: string; factor?: "totp" | "sms" }): Promise<User> {
     const host = this.mfaHosts.get(input.mfaToken) ?? this.baseUrl;
-    const s = await this.post<Session>("/v1/client/sign_in/mfa", { mfa_token: input.mfaToken, code: input.code }, host);
+    const s = await this.post<Session>("/v1/client/sign_in/mfa", { mfa_token: input.mfaToken, code: input.code, ...(input.factor ? { factor: input.factor } : {}) }, host);
     this.mfaHosts.delete(input.mfaToken);
     await this.save(s.user, s, host);
     return s.user;
@@ -388,9 +450,26 @@ export class FoxLogin {
     return this.completeSignIn("/v1/client/sign_in/email_code/verify", input, await this.hostForEmail(input.email));
   }
 
-  /** Emails a password reset code. Always resolves to `{status: "code_sent"}`. */
-  async startPasswordReset(input: { email: string }): Promise<{ status: "code_sent" }> {
-    return this.post("/v1/client/password_reset", input, await this.hostForEmail(input.email));
+  /**
+   * Emails a password reset code (`code_sent`), or, when the application's
+   * `password_reset.method` is `link`, a link to your reset page (`link_sent`). The link is
+   * `redirectUrl` (one of the application's redirect URLs; default: the one set in the
+   * dashboard) plus `?reset_token=…`; finish with `confirmPasswordResetLink`. Always resolves
+   * the same way, whether or not the address has an account.
+   */
+  async startPasswordReset(input: { email: string; redirectUrl?: string }): Promise<{ status: "code_sent" | "link_sent" }> {
+    const body = { email: input.email, ...(input.redirectUrl ? { redirect_url: input.redirectUrl } : {}) };
+    return this.post("/v1/client/password_reset", body, await this.hostForEmail(input.email));
+  }
+
+  /** Is the `reset_token` of a reset link still good? Throws `invalid_reset_token` when not. */
+  async checkPasswordResetLink(input: { token: string }): Promise<{ status: "valid" }> {
+    return this.post("/v1/client/password_reset/link/check", { token: input.token }, await this.hostOfToken(input.token, "prt"));
+  }
+
+  /** Sets the new password with the `reset_token` of the link, ends other sessions and signs in. */
+  async confirmPasswordResetLink(input: { token: string; password: string }): Promise<SignInResult> {
+    return this.completeSignIn("/v1/client/password_reset/link/confirm", { token: input.token, password: input.password }, await this.hostOfToken(input.token, "prt"));
   }
 
   /** Sets the new password with the emailed code, ends all other sessions and signs in. */
@@ -453,17 +532,52 @@ export class FoxLogin {
    * by `handleRedirect` when the browser comes back to `redirectUri`.
    */
   signInWithGoogle(input: { redirectUri: string; country?: string }): void {
+    this.signInWithProvider({ ...input, provider: "google" });
+  }
+
+  /**
+   * The URL that starts sign-in with Google, Microsoft, GitHub or Apple. The provider must be
+   * on for the application; `redirectUri` must be one of its redirect URLs. The browser comes
+   * back the same way for every provider: handle it with `handleRedirect`.
+   */
+  oauthSignInUrl(input: { provider: SocialProvider; redirectUri: string; state?: string; country?: string }): string {
+    const q = new URLSearchParams({ publishable_key: this.key, redirect_uri: input.redirectUri });
+    if (input.state) q.set("state", input.state);
+    if (input.country) q.set("country", input.country);
+    return `${this.baseUrl}/v1/oauth/${encodeURIComponent(input.provider)}/start?${q}`;
+  }
+
+  /**
+   * Browser: sends the user to the provider. A random `state` is kept in sessionStorage and
+   * checked by `handleRedirect` when the browser comes back to `redirectUri`.
+   */
+  signInWithProvider(input: { provider: SocialProvider; redirectUri: string; country?: string }): void {
     const state = randomState();
     try {
       globalThis.sessionStorage?.setItem(STATE_KEY, state);
     } catch {
       /* storage blocked: the state check is skipped */
     }
-    globalThis.location.assign(this.googleSignInUrl({ ...input, state }));
+    globalThis.location.assign(this.oauthSignInUrl({ ...input, state }));
   }
 
   /**
-   * Call on the page Google sign-in returns to (with its URL, by default `location.href`).
+   * Emails a sign-in link to `redirectUri` (one of the application's redirect URLs) with
+   * `fox_magic` and `fox_region` added. Always resolves to `{status: "link_sent"}`. The link
+   * works once, for 15 minutes, on any device; `handleRedirect` on that page signs in.
+   */
+  async sendMagicLink(input: { email: string; redirectUri: string }): Promise<{ status: "link_sent" }> {
+    return this.post("/v1/client/sign_in/magic_link", { email: input.email, redirect_uri: input.redirectUri }, await this.hostForEmail(input.email));
+  }
+
+  /** Signs in with the `fox_magic` token of a magic link, at the region `fox_region` names. */
+  async signInWithMagicLink(input: { token: string; region?: string | null }): Promise<SignInResult> {
+    return this.completeSignIn("/v1/client/sign_in/magic_link/verify", { token: input.token }, input.region ? await this.hostOf(input.region) : this.baseUrl);
+  }
+
+  /**
+   * Call on the page a social sign-in (Google, Microsoft, GitHub, Apple) or a magic link
+   * returns to (with its URL, by default `location.href`).
    * Resolves to `null` when the URL is not a Fox Login return; otherwise signs in
    * (`signed_in` / `mfa_required` / `mfa_setup_required`), or, for a new user, asks first:
    * `country_required` (the country) or `profile_required` (the application's required fields
@@ -473,7 +587,10 @@ export class FoxLogin {
   async handleRedirect(url: string = globalThis.location?.href ?? ""): Promise<SignInResult | { status: "country_required"; ticket: string } | GoogleProfileRequired | null> {
     const u = new URL(url);
     const q = u.searchParams;
-    if (!q.has("fox_code") && !q.has("fox_status") && !q.has("fox_error")) return null;
+    if (!q.has("fox_code") && !q.has("fox_status") && !q.has("fox_error") && !q.has("fox_magic")) return null;
+    // A magic link may be opened in another browser than the one that asked for it: no state.
+    const magic = q.get("fox_magic");
+    if (magic) return this.signInWithMagicLink({ token: magic, region: q.get("fox_region") });
     let expected: string | null = null;
     try {
       expected = globalThis.sessionStorage?.getItem(STATE_KEY) ?? null;
@@ -485,7 +602,7 @@ export class FoxLogin {
       throw new FoxLoginError({ status: 400, code: "invalid_state", message: "The sign-in did not start in this browser. Start again.", retryable: false });
     }
     const err = q.get("fox_error");
-    if (err) throw new FoxLoginError({ status: 400, code: err, message: `Google sign-in did not finish (${err}).`, retryable: err !== "access_denied" });
+    if (err) throw new FoxLoginError({ status: 400, code: err, message: `The sign-in did not finish (${err}).`, retryable: err !== "access_denied" && err !== "email_not_verified" });
     if (q.get("fox_status") === "country_required") return { status: "country_required", ticket: q.get("fox_ticket") ?? "" };
     if (q.get("fox_status") === "profile_required") {
       return { status: "profile_required", ticket: q.get("fox_ticket") ?? "", fields: (q.get("fox_fields") ?? "").split(",").filter(Boolean), country: q.get("fox_country") };
@@ -536,6 +653,277 @@ export class FoxLogin {
     this.session = { ...this.session, user: u };
     await this.storage.set(this.storageKey, JSON.stringify(this.session));
     this.emit();
+  }
+
+  /** Host of the region a token names (`prt_tr_…`, `fit_eu_…`); the entry host otherwise. */
+  private async hostOfToken(token: string, prefix: string): Promise<string> {
+    const region = regionOfToken(token, prefix);
+    return region ? this.hostOf(region) : this.baseUrl;
+  }
+
+  /** A call with the signed-in user's access token, at the host of the user's region. */
+  private async authed<T>(method: string, path: string, body?: unknown): Promise<T> {
+    const token = await this.getToken();
+    if (!token) throw new FoxLoginError({ status: 401, code: "signed_out", message: "Sign in first.", retryable: false });
+    return request<T>(this.fetchImpl, `${await this.sessionHost()}${path}`, { method, headers: { "x-fox-publishable-key": this.key, authorization: `Bearer ${token}` }, body });
+  }
+
+  /** A client call that follows one `409 wrong_region` to the host the server names. */
+  private async postFollowingRegion<T>(path: string, body: unknown, host: string): Promise<{ r: T; host: string }> {
+    try {
+      return { r: await this.post<T>(path, body, host), host };
+    } catch (e) {
+      if (!(e instanceof FoxLoginError && e.code === "wrong_region" && typeof e.details.host === "string")) throw e;
+      const next = this.hostOverrides[String(e.details.region ?? "").toUpperCase()] ?? e.details.host.replace(/\/$/, "");
+      return { r: await this.post<T>(path, body, next), host: next };
+    }
+  }
+
+  /**
+   * Sign-up in steps (email, code, password), step 1: emails a six-digit code. No user exists
+   * yet. Always resolves to `{status: "verification_sent"}`. `signUp` keeps working; use either.
+   */
+  async startSignUp(input: { email: string; country: string }): Promise<{ status: "verification_sent" }> {
+    if (!isValidEmail(input.email)) {
+      throw new FoxLoginError({ status: 0, code: "invalid_email", message: "Enter a valid email address.", details: { field: "email" } });
+    }
+    const first = await this.hostOf(await this.regionForCountry(input.country));
+    const { host } = await this.postFollowingRegion("/v1/client/sign_up/start", { email: input.email, country: input.country }, first);
+    this.emailHosts.set(input.email.trim().toLowerCase(), host);
+    return { status: "verification_sent" };
+  }
+
+  /** Step 2 (optional): is the code right? Does not use it up. Throws `invalid_code` when not. */
+  async checkSignUpCode(input: { email: string; code: string }): Promise<{ status: "code_valid" }> {
+    return this.post("/v1/client/sign_up/code", input, await this.hostForEmail(input.email));
+  }
+
+  /**
+   * Step 3: the code, the password and the profile create the user and sign them in. A
+   * rejected password or field does not use the code up: correct it and send again.
+   */
+  async completeSignUp(input: { email: string; code: string; password: string; name?: string; profile?: Record<string, unknown> }): Promise<SignInResult> {
+    return this.completeSignIn("/v1/client/sign_up/complete", input, await this.hostForEmail(input.email));
+  }
+
+  /**
+   * Confirms it is still the user before a sensitive action: send exactly one of `password`
+   * and `code` (a current authenticator code). The session gets a fresh access token whose
+   * `auth_time` is now (a code also sets `mfa` and `mfa_time`); `getToken()` returns it and
+   * your backend checks those claims. The refresh token does not change.
+   */
+  async stepUp(input: { password: string } | { code: string }): Promise<StepUpResult> {
+    const body = "password" in input ? { password: input.password } : { code: input.code };
+    const r = await this.authed<{ session_id: string; access_token: string; expires_in: number; auth_time: number; amr: string[]; mfa: boolean }>("POST", "/v1/client/step_up", body);
+    if (this.session) {
+      this.session = { ...this.session, access_token: r.access_token, expires_at: Date.now() + r.expires_in * 1000, session_id: r.session_id ?? this.session.session_id };
+      await this.storage.set(this.storageKey, JSON.stringify(this.session));
+      this.emit();
+    }
+    return { authTime: r.auth_time, amr: r.amr ?? [], mfa: Boolean(r.mfa) };
+  }
+
+  /** What an invitation token (`fox_invitation` in the emailed link) stands for. Changes nothing. */
+  async lookupInvitation(input: { token: string }): Promise<InvitationInfo> {
+    const { r } = await this.postFollowingRegion<InvitationInfo>("/v1/client/invitations/lookup", { token: input.token }, await this.hostOfToken(input.token, "fit"));
+    return r;
+  }
+
+  /**
+   * Accepts an invitation: creates the invited account and signs it in. `password` is needed
+   * when the lookup says `password.required`; `name` and `profile` carry the fields the
+   * invitation did not set.
+   */
+  async acceptInvitation(input: { token: string; password?: string; name?: string; profile?: Record<string, unknown> }): Promise<SignInResult> {
+    const first = await this.hostOfToken(input.token, "fit");
+    try {
+      return await this.completeSignIn("/v1/client/invitations/accept", input, first);
+    } catch (e) {
+      if (!(e instanceof FoxLoginError && e.code === "wrong_region" && typeof e.details.host === "string")) throw e;
+      return this.completeSignIn("/v1/client/invitations/accept", input, this.hostOverrides[String(e.details.region ?? "").toUpperCase()] ?? e.details.host.replace(/\/$/, ""));
+    }
+  }
+
+  /** Passkeys, low level: starts adding a passkey for the signed-in user. */
+  async startPasskeyRegistration(): Promise<PasskeyChallenge> {
+    return challenge(await this.authed("POST", "/v1/client/passkeys/register/start"));
+  }
+
+  /** Passkeys, low level: stores the passkey the browser made (`credential.toJSON()`). */
+  finishPasskeyRegistration(input: { passkeyToken: string; credential: Record<string, unknown>; name?: string }): Promise<Passkey> {
+    return this.authed<Passkey>("POST", "/v1/client/passkeys/register/finish", { passkey_token: input.passkeyToken, credential: input.credential, ...(input.name ? { name: input.name } : {}) });
+  }
+
+  /**
+   * Browser: adds a passkey for the signed-in user (shows the browser's passkey prompt).
+   * `name` is what the user calls it, e.g. "MacBook". Throws `passkeys_unsupported` where the
+   * browser has no WebAuthn and `passkey_cancelled` when the user closes the prompt.
+   */
+  async registerPasskey(input: { name?: string } = {}): Promise<Passkey> {
+    const c = await this.startPasskeyRegistration();
+    return this.finishPasskeyRegistration({ passkeyToken: c.passkeyToken, credential: await webauthn("create", c.options), name: input.name });
+  }
+
+  /** The signed-in user's passkeys, oldest first. */
+  async listPasskeys(): Promise<Passkey[]> {
+    return (await this.authed<{ data: Passkey[] }>("GET", "/v1/client/passkeys")).data;
+  }
+
+  renamePasskey(input: { id: string; name: string }): Promise<Passkey> {
+    return this.authed<Passkey>("PATCH", `/v1/client/passkeys/${encodeURIComponent(input.id)}`, { name: input.name });
+  }
+
+  /** Removes a passkey of the signed-in user; it stops working at once. */
+  deletePasskey(input: { id: string }): Promise<void> {
+    return this.authed<void>("DELETE", `/v1/client/passkeys/${encodeURIComponent(input.id)}`);
+  }
+
+  /** Passkeys, low level: starts a sign-in without an email (the browser lists the passkeys). */
+  async startPasskeySignIn(): Promise<PasskeyChallenge> {
+    return challenge(await this.post("/v1/client/sign_in/passkey", undefined));
+  }
+
+  /** Passkeys, low level: signs in with the browser's answer. A passkey is a complete sign-in. */
+  finishPasskeySignIn(input: { passkeyToken: string; credential: Record<string, unknown> }): Promise<SignInResult> {
+    return this.completeSignIn("/v1/client/sign_in/passkey/verify", { passkey_token: input.passkeyToken, credential: input.credential });
+  }
+
+  /** Browser: signs in with a passkey; no email or password is typed. */
+  async signInWithPasskey(): Promise<SignInResult> {
+    const c = await this.startPasskeySignIn();
+    return this.finishPasskeySignIn({ passkeyToken: c.passkeyToken, credential: await webauthn("get", c.options) });
+  }
+
+  /** Passkeys, low level: starts the second step for an `mfa_required` whose factors have `passkey`. */
+  async startPasskeyMfa(input: { mfaToken: string }): Promise<PasskeyChallenge> {
+    return challenge(await this.post("/v1/client/sign_in/mfa/passkey", { mfa_token: input.mfaToken }, this.mfaHosts.get(input.mfaToken) ?? this.baseUrl));
+  }
+
+  /** Passkeys, low level: finishes the second step with the browser's answer. */
+  async finishPasskeyMfa(input: { mfaToken: string; passkeyToken: string; credential: Record<string, unknown> }): Promise<User> {
+    const host = this.mfaHosts.get(input.mfaToken) ?? this.baseUrl;
+    const s = await this.post<Session>("/v1/client/sign_in/mfa/passkey/verify", { mfa_token: input.mfaToken, passkey_token: input.passkeyToken, credential: input.credential }, host);
+    this.mfaHosts.delete(input.mfaToken);
+    await this.save(s.user, s, host);
+    return s.user;
+  }
+
+  /** Browser: the second sign-in step with a passkey instead of a code. */
+  async verifyMfaWithPasskey(input: { mfaToken: string }): Promise<User> {
+    const c = await this.startPasskeyMfa(input);
+    return this.finishPasskeyMfa({ mfaToken: input.mfaToken, passkeyToken: c.passkeyToken, credential: await webauthn("get", c.options) });
+  }
+
+  /** Second step by SMS, part 1: sends the code to the user's enrolled phone; then `verifyMfa` with `factor: "sms"`. */
+  sendMfaSmsCode(input: { mfaToken: string }): Promise<{ status: "code_sent" }> {
+    return this.post("/v1/client/sign_in/mfa/sms", { mfa_token: input.mfaToken }, this.mfaHosts.get(input.mfaToken) ?? this.baseUrl);
+  }
+
+  /**
+   * Starts enrolling a phone as a second factor: sends it a code. For the signed-in user, or
+   * with `mfaToken` from `mfa_setup_required`. Not a factor until `enableSmsMfa`.
+   */
+  async setupSmsMfa(input: { phone: string; mfaToken?: string }): Promise<{ status: "code_sent" }> {
+    const phone = normalizePhone(input.phone);
+    if (!phone) throw new FoxLoginError({ status: 0, code: "invalid_field", message: "phone: an international number such as +905321234567.", details: { field: "phone" } });
+    return this.mfaCall("/v1/client/mfa/sms/setup", { phone }, input.mfaToken);
+  }
+
+  /**
+   * Confirms the phone with the code. `phone` comes back with the middle hidden. With
+   * `mfaToken` the waiting sign-in finishes too and `user` is the signed-in user.
+   */
+  async enableSmsMfa(input: { code: string; mfaToken?: string }): Promise<{ factor: "sms"; phone: string; user: User | null }> {
+    const r = await this.mfaCall<{ factor: "sms"; phone: string } & Partial<Session>>("/v1/client/mfa/sms/enable", { code: input.code }, input.mfaToken);
+    let user: User | null = null;
+    if (input.mfaToken && r.user && r.access_token) {
+      const host = this.mfaHosts.get(input.mfaToken) ?? this.baseUrl;
+      this.mfaHosts.delete(input.mfaToken);
+      await this.save(r.user, r as Session, host);
+      user = r.user;
+    }
+    return { factor: "sms", phone: r.phone, user };
+  }
+
+  /** Sends a code to the signed-in user's enrolled phone, before `removeSmsMfa`. */
+  sendSmsMfaCode(): Promise<{ status: "code_sent" }> {
+    return this.mfaCall("/v1/client/mfa/sms/send", {});
+  }
+
+  /** Removes the phone as a second factor; needs a code from `sendSmsMfaCode`. */
+  async removeSmsMfa(input: { code: string }): Promise<void> {
+    await this.mfaCall<void>("/v1/client/mfa/sms/remove", { code: input.code });
+  }
+
+  /**
+   * The URL of a hosted page (the sign-in pages Fox Login serves for the application).
+   * `state` is a random value you keep and compare on return; `codeChallenge` comes from
+   * `createPkce()`. `redirectUri` must be one of the application's redirect URLs.
+   */
+  hostedSignInUrl(input: { redirectUri: string; state: string; codeChallenge: string; locale?: "en" | "tr" | "de"; page?: HostedPage }): string {
+    const q = new URLSearchParams({ publishable_key: this.key, redirect_uri: input.redirectUri, state: input.state, code_challenge: input.codeChallenge, code_challenge_method: "S256" });
+    if (input.locale) q.set("locale", input.locale);
+    return `${this.baseUrl}/hosted/${input.page ?? "sign-in"}?${q}`;
+  }
+
+  /**
+   * Browser: sends the user to the hosted sign-in (or sign-up) page. The state and the PKCE
+   * verifier are kept in sessionStorage for `handleHostedRedirect`.
+   */
+  async signInWithHostedPage(input: { redirectUri: string; locale?: "en" | "tr" | "de"; page?: HostedPage }): Promise<void> {
+    const state = randomState();
+    const { codeVerifier, codeChallenge } = await createPkce();
+    const store = globalThis.sessionStorage;
+    if (!store) throw new FoxLoginError({ status: 0, code: "storage_unavailable", message: "sessionStorage is needed to keep the sign-in state. Use hostedSignInUrl and exchangeHostedCode instead.", retryable: false });
+    store.setItem(HOSTED_KEY, JSON.stringify({ state, codeVerifier, redirectUri: input.redirectUri }));
+    globalThis.location.assign(this.hostedSignInUrl({ ...input, state, codeChallenge }));
+  }
+
+  /**
+   * Call on the page a hosted page returns to. Resolves to `null` when the URL carries no
+   * `code`; otherwise compares `state` with the one kept by `signInWithHostedPage` (a mismatch
+   * or a missing one throws `invalid_state` and nothing is sent) and exchanges the code.
+   */
+  async handleHostedRedirect(url: string = globalThis.location?.href ?? ""): Promise<SignInResult | null> {
+    const q = new URL(url).searchParams;
+    const code = q.get("code");
+    if (!code) return null;
+    let kept: { state?: string; codeVerifier?: string; redirectUri?: string } | null = null;
+    try {
+      kept = JSON.parse(globalThis.sessionStorage?.getItem(HOSTED_KEY) ?? "null");
+      globalThis.sessionStorage?.removeItem(HOSTED_KEY);
+    } catch {
+      kept = null;
+    }
+    if (!kept?.state || !kept.codeVerifier || !kept.redirectUri || q.get("state") !== kept.state) {
+      throw new FoxLoginError({ status: 400, code: "invalid_state", message: "The sign-in did not start in this browser. Start again.", retryable: false });
+    }
+    return this.exchangeHostedCode({ code, codeVerifier: kept.codeVerifier, redirectUri: kept.redirectUri, region: q.get("fox_region") });
+  }
+
+  /**
+   * Exchanges the one-time `code` of a hosted page for the session, at the host of the
+   * `fox_region` that came with it. Compare `state` yourself first. A refusal is
+   * `invalid_grant` (`details.reason`); send the user to the hosted page again.
+   */
+  async exchangeHostedCode(input: { code: string; codeVerifier: string; redirectUri: string; region?: string | null }): Promise<SignInResult> {
+    const host = input.region ? await this.hostOf(input.region) : this.baseUrl;
+    return this.completeSignIn("/v1/client/hosted/token", { code: input.code, code_verifier: input.codeVerifier, redirect_uri: input.redirectUri }, host);
+  }
+
+  /**
+   * The URL of the hosted sign-out page for the current session (on the host of the user's
+   * region). The browser comes back to `redirectUri` with `fox_status=signed_out` or
+   * `cancelled`; call `signOut()` there to forget the session locally. Null when signed out.
+   */
+  async hostedSignOutUrl(input: { redirectUri: string; state?: string; locale?: "en" | "tr" | "de" }): Promise<string | null> {
+    await this.loaded;
+    const s = this.session;
+    if (!s?.session_id) return null;
+    const q = new URLSearchParams({ publishable_key: this.key, redirect_uri: input.redirectUri, session_id: s.session_id });
+    if (input.state) q.set("state", input.state);
+    if (input.locale) q.set("locale", input.locale);
+    return `${await this.sessionHost()}/hosted/sign-out?${q}`;
   }
 
   /** Ends the session on the server and locally. */

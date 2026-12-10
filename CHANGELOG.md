@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.10.0-beta.1 — 2026-12-10
+
+Pre-release: it follows server features that are not on the production service yet.
+
+- **Token verification.** `verifyToken` picks the key by the token's `kid` and accepts
+  ML-DSA-44 tokens (FIPS 204, RFC 9964, JWK type `AKP`) next to EdDSA, for applications that
+  set `token_alg`. A token whose `alg` is not the algorithm of its key is refused. ML-DSA comes
+  from `@noble/post-quantum` (new dependency of `foxlogin/server`). New option `jwks` (a JSON
+  key set; `keys` still works for EdDSA) and `fetch`.
+- **Token claims.** `SessionClaims` has the optional `amr`, `auth_time`, `mfa`, `mfa_time`,
+  `email` and `email_verified`. `requireFreshAuth(claims, { maxAge, mfa, mfaMaxAge })` checks
+  them before a sensitive action; `fox.stepUp({ password })` / `stepUp({ code })` gets the
+  fresh token.
+- **Sign-up in steps:** `startSignUp`, `checkSignUpCode`, `completeSignUp`.
+- **Password reset by link:** `startPasswordReset({ email, redirectUrl })` can resolve to
+  `link_sent`; `checkPasswordResetLink`, `confirmPasswordResetLink`.
+- **Passkeys:** `registerPasskey`, `listPasskeys`, `renamePasskey`, `deletePasskey`,
+  `signInWithPasskey` (no email typed), `verifyMfaWithPasskey`, and the start/finish pairs
+  behind them. Sign-in results carry `factors` when the server sends them.
+- **Invitations:** `lookupInvitation`, `acceptInvitation`; in `foxlogin/server`
+  `invitations.create`, `bulk`, `list`, `get`, `revoke`, `resend`.
+- **More providers:** `oauthSignInUrl` and `signInWithProvider` for Microsoft, GitHub and
+  Apple (and Google); `handleRedirect` handles all of them and magic links
+  (`sendMagicLink`, `signInWithMagicLink`). In `foxlogin/server`: `providers.list`, `get`,
+  `update`.
+- **SMS as a second factor:** `sendMfaSmsCode`, `verifyMfa({ factor: "sms" })`,
+  `setupSmsMfa`, `enableSmsMfa`, `sendSmsMfaCode`, `removeSmsMfa`.
+- **Hosted sign-in pages:** `signInWithHostedPage`, `handleHostedRedirect` (S256 PKCE and a
+  state check), `hostedSignInUrl`, `createPkce`, `exchangeHostedCode`, `hostedSignOutUrl`.
+- `foxlogin/server`: `users.batch`, `users.listPasskeys`, `users.deletePasskey`.
+- Node.js 20.19 or newer (was 20).
+
+Not changed: every existing call and result. `verifyToken` now also refuses a token without a
+`kid` or without `sub` (Fox Login never issued such tokens).
+
 ## 0.9.0 — 2026-12-04
 
 - `sendSmsCode({ phone })` and `signInWithSms({ phone, code })`: passwordless sign-in with an SMS
