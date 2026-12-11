@@ -330,6 +330,15 @@ export class Discovery {
     return !!this.copy && Date.now() - this.copy.fetchedAt >= this.copy.maxAge * 1000 && Date.now() - this.failedAt >= RETRY_AFTER_FAILURE_MS;
   }
 
+  /**
+   * Fetches again unless the copy is younger than `ms` (an unknown key id must not make every
+   * bad token read the document). Never throws.
+   */
+  async refreshIfOlder(ms: number): Promise<void> {
+    const due = (!this.copy || Date.now() - this.copy.fetchedAt >= ms) && Date.now() - this.failedAt >= RETRY_AFTER_FAILURE_MS;
+    if (due) await this.refresh();
+  }
+
   /** Fetches (or revalidates) now; resolves when done. Never throws. */
   refresh(): Promise<void> {
     this.inflight ??= this.fetchNow().finally(() => {

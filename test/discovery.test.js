@@ -315,4 +315,9 @@ test("verifyToken: the key sets and issuer come from the document; a new region'
   const other = await new SignJWT({ sub: "u" }).setProtectedHeader({ alg: "EdDSA", kid: "us-v1" }).setIssuer("https://api.foxlogin.app").setIssuedAt(now).setExpirationTime(now + 600).sign(privateKey);
   await assert.rejects(verifyToken(other, { fetch: f }), (e) => e.code === "invalid_token");
   assert.equal((await verifyToken(other, { fetch: f, issuer: "https://api.foxlogin.app" })).sub, "u");
+  // An unknown kid within 30 s of the last read does not read the document again.
+  const reads = f.docs().length;
+  const stray = await new SignJWT({ sub: "u" }).setProtectedHeader({ alg: "EdDSA", kid: "nobody" }).setIssuer("https://id.foxlogin.app").setIssuedAt(now).setExpirationTime(now + 600).sign(privateKey);
+  await assert.rejects(verifyToken(stray, { fetch: f }), (e) => e.code === "invalid_token");
+  assert.equal(f.docs().length, reads);
 });

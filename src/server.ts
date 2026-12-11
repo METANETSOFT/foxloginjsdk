@@ -161,7 +161,7 @@ async function findKey(kid: string, opts: VerifyOptions, trust: { urls: string[]
   if (!k) {
     let urls = trust.urls;
     if (trust.discovery) {
-      await trust.discovery.refresh();
+      await trust.discovery.refreshIfOlder(JWKS_COOLDOWN_MS);
       const doc = trust.discovery.current();
       urls = doc.jwks_uris.length ? doc.jwks_uris : urls;
       trust.issuer = opts.issuer ?? doc.issuer;
