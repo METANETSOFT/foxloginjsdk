@@ -10,6 +10,7 @@ const pair = (n) => ({ session_id: "ses_1", access_token: `at${n}`, refresh_toke
 function mockFetch(routes) {
   const calls = [];
   const fn = async (url, init) => {
+    if (new URL(url).pathname === "/.well-known/foxlogin-configuration") return new Response("{}", { status: 404 }); // a server without discovery: the built-ins
     const path = new URL(url).pathname;
     calls.push({ url, path, init, body: init.body ? JSON.parse(init.body) : undefined });
     const r = routes[path];

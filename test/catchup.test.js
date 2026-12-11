@@ -13,6 +13,7 @@ const s256 = (v) => createHash("sha256").update(v).digest("base64url");
 function mockFetch(routes) {
   const calls = [];
   const fn = async (url, init = {}) => {
+    if (new URL(url).pathname === "/.well-known/foxlogin-configuration") return new Response("{}", { status: 404 }); // a server without discovery: the built-ins
     const u = new URL(url);
     const method = init.method ?? "GET";
     calls.push({ url, host: u.host, path: u.pathname, method, init, body: init.body ? JSON.parse(init.body) : undefined });

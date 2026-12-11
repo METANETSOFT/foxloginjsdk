@@ -1,13 +1,16 @@
 import { importJWK, jwtVerify, type JWTVerifyGetKey } from "jose";
 import { ml_dsa44 } from "@noble/post-quantum/ml-dsa.js";
+import { DEFAULT_DISCOVERY_BASE, DEFAULT_JWKS_URI, Discovery, HostPolicy, fillPath, operationOf, type DiscoveryDocument, type RequestOptions } from "./discovery.js";
 import { FoxLoginError, request } from "./errors.js";
 import type { Labels, Passkey, Provider, SessionClaims, SocialProvider, User, UserInvitation } from "./types.js";
 
 export { FoxLoginError } from "./errors.js";
 export type { SessionClaims, User, Region, Passkey, Provider, SocialProvider, UserInvitation, Labels } from "./types.js";
+export type { DiscoveryDocument, DiscoveryOperation, DiscoveryRegion, RequestOptions, ServerKind } from "./discovery.js";
 
+/** The built-in issuer; the discovery document's `issuer` is used when it can be read. */
 export const ISSUER = "https://api.foxlogin.app";
-const DEFAULT_JWKS = `${ISSUER}/.well-known/jwks.json`;
+const DEFAULT_JWKS = DEFAULT_JWKS_URI;
 const JWKS_TTL_MS = 60 * 60 * 1000;
 const JWKS_COOLDOWN_MS = 30_000;
 const LEEWAY_S = 60;
@@ -36,8 +39,20 @@ export interface FoxJwk {
 const jwksCache = new Map<string, { keys: FoxJwk[]; fetchedAt: number }>();
 
 export interface VerifyOptions {
-  /** Default https://api.foxlogin.app/.well-known/jwks.json */
+  /**
+   * One key set to use instead of the discovery document's `jwks_uris` (default: every key set
+   * the document lists, one per region; built-in https://api.foxlogin.app/.well-known/jwks.json).
+   */
   jwksUrl?: string;
+  /**
+   * The `iss` tokens must carry. Default: the discovery document's `issuer`; with `jwksUrl`,
+   * `jwks` or `keys` (keys pinned by you, no document is read) https://api.foxlogin.app.
+   */
+  issuer?: string;
+  /** Where to read the discovery document. Default https://api.foxlogin.app. Its host is trusted. */
+  discoveryUrl?: string;
+  /** Extra hosts the discovery document may name (see the README, "Hosts and paths"). */
+  allowedHosts?: string[];
   /** Reject tokens of other applications. */
   applicationId?: string;
   /** Inject a key set as JSON (tests, offline). Works for EdDSA and ML-DSA-44 keys. */
@@ -69,6 +84,24 @@ function jsonPart(s: string, what: string): Record<string, unknown> {
   return v as Record<string, unknown>;
 }
 
+/** One discovery client per `fetch` and address, shared by every `verifyToken` and admin client. */
+const discoveries = new WeakMap<object, Map<string, Discovery>>();
+
+/** The shared discovery client for these options (server side: `If-None-Match`, memory only). */
+export function serverDiscovery(opts: { discoveryUrl?: string; baseUrl?: string; allowedHosts?: string[]; fetch?: typeof fetch }): Discovery {
+  const raw = opts.fetch ?? globalThis.fetch;
+  const url = opts.discoveryUrl ?? opts.baseUrl ?? DEFAULT_DISCOVERY_BASE;
+  const key = `${url}|${(opts.baseUrl ?? "")}|${(opts.allowedHosts ?? []).join(",")}`;
+  let byKey = discoveries.get(raw);
+  if (!byKey) discoveries.set(raw, (byKey = new Map()));
+  let d = byKey.get(key);
+  if (!d) {
+    d = new Discovery({ url, fetch: (opts.fetch ?? globalThis.fetch.bind(globalThis)) as typeof fetch, policy: new HostPolicy([opts.discoveryUrl, opts.baseUrl], opts.allowedHosts), browser: false });
+    byKey.set(key, d);
+  }
+  return d;
+}
+
 async function fetchJwks(url: string, fetchImpl: typeof fetch): Promise<FoxJwk[]> {
   let body: unknown;
   try {
@@ -85,19 +118,58 @@ async function fetchJwks(url: string, fetchImpl: typeof fetch): Promise<FoxJwk[]
   return list;
 }
 
-/** The key the token names: from the cache, refetching once when the `kid` is new. */
-async function findKey(kid: string, opts: VerifyOptions): Promise<FoxJwk> {
+/** The key sets to look in and the issuer to require, from the options or the discovery document. */
+async function trustOf(opts: VerifyOptions): Promise<{ urls: string[]; issuer: string; discovery: Discovery | null }> {
+  if (opts.jwks || opts.keys || opts.jwksUrl) return { urls: [opts.jwksUrl ?? DEFAULT_JWKS], issuer: opts.issuer ?? ISSUER, discovery: null };
+  const discovery = serverDiscovery(opts);
+  const doc = await discovery.get();
+  return { urls: doc.jwks_uris.length ? doc.jwks_uris : [DEFAULT_JWKS], issuer: opts.issuer ?? doc.issuer, discovery };
+}
+
+/** Every key of these key sets: cached ones, fetched when missing or older than an hour. A key set that cannot be read is skipped. */
+async function keysOf(urls: string[], fetchImpl: typeof fetch, force: boolean): Promise<{ keys: FoxJwk[]; errors: string[] }> {
+  const errors: string[] = [];
+  const lists = await Promise.all(
+    urls.map(async (url) => {
+      const cached = jwksCache.get(url);
+      const old = !cached || Date.now() - cached.fetchedAt > JWKS_TTL_MS || (force && Date.now() - cached.fetchedAt > JWKS_COOLDOWN_MS);
+      if (!old) return cached.keys;
+      try {
+        return await fetchJwks(url, fetchImpl);
+      } catch (e) {
+        errors.push(e instanceof Error ? e.message : String(e));
+        return cached?.keys ?? [];
+      }
+    }),
+  );
+  return { keys: lists.flat(), errors };
+}
+
+/**
+ * The key the token names: from the cached key sets, and when the `kid` is new, once more
+ * after refreshing the discovery document (a region added later) and its key sets.
+ */
+async function findKey(kid: string, opts: VerifyOptions, trust: { urls: string[]; issuer: string; discovery: Discovery | null }): Promise<FoxJwk> {
   if (opts.jwks) {
     const k = opts.jwks.keys.find((j) => j.kid === kid);
     if (!k) throw invalid("The token names a key that is not in the key set.");
     return k;
   }
-  const url = opts.jwksUrl ?? DEFAULT_JWKS;
   const fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
-  let cached = jwksCache.get(url);
-  if (!cached || Date.now() - cached.fetchedAt > JWKS_TTL_MS) cached = { keys: await fetchJwks(url, fetchImpl), fetchedAt: Date.now() };
-  let k = cached.keys.find((j) => j.kid === kid);
-  if (!k && Date.now() - cached.fetchedAt > JWKS_COOLDOWN_MS) k = (await fetchJwks(url, fetchImpl)).find((j) => j.kid === kid);
+  let { keys, errors } = await keysOf(trust.urls, fetchImpl, false);
+  let k = keys.find((j) => j.kid === kid);
+  if (!k) {
+    let urls = trust.urls;
+    if (trust.discovery) {
+      await trust.discovery.refresh();
+      const doc = trust.discovery.current();
+      urls = doc.jwks_uris.length ? doc.jwks_uris : urls;
+      trust.issuer = opts.issuer ?? doc.issuer;
+    }
+    ({ keys, errors } = await keysOf(urls, fetchImpl, true));
+    k = keys.find((j) => j.kid === kid);
+  }
+  if (!k && errors.length && !keys.length) throw invalid(errors[0] ?? "Could not load the Fox Login public keys.");
   if (!k) throw invalid("The token names a key that Fox Login does not publish.");
   return k;
 }
@@ -111,9 +183,9 @@ function algOfKey(k: FoxJwk): TokenAlg {
 }
 
 /** exp (60 s leeway), nbf, iss and sub, exactly as for EdDSA tokens. */
-function checkClaims(p: Record<string, unknown>): void {
+function checkClaims(p: Record<string, unknown>, issuer: string): void {
   const now = Math.floor(Date.now() / 1000);
-  if (p.iss !== ISSUER) throw invalid("The token was not issued by Fox Login.");
+  if (p.iss !== issuer) throw invalid("The token was not issued by Fox Login.");
   if (typeof p.exp !== "number" || p.exp + LEEWAY_S < now) throw invalid("The token has expired.");
   if (p.nbf !== undefined && (typeof p.nbf !== "number" || p.nbf - LEEWAY_S > now)) throw invalid("The token is not valid yet.");
   if (typeof p.sub !== "string" || !p.sub) throw invalid("The token has no subject.");
@@ -140,19 +212,20 @@ export async function verifyToken(token: string, opts: VerifyOptions = {}): Prom
     if (alg !== "EdDSA" && alg !== "Ed25519" && alg !== "ML-DSA-44") throw invalid("The token's algorithm is not accepted (EdDSA or ML-DSA-44 only).");
     if (header.crit !== undefined || header.b64 !== undefined) throw invalid("The token uses an extension that is not supported.");
 
+    const trust = await trustOf(opts);
     let payload: Record<string, unknown>;
     if (opts.keys && !opts.jwks) {
       // A jose resolver was injected: jose picks the key. It cannot be asked for AKP keys here.
       if (alg === "ML-DSA-44") throw invalid("ML-DSA-44 tokens need the `jwks` option (or the default key set), not `keys`.");
-      payload = (await jwtVerify(token, opts.keys, { algorithms: ["EdDSA", "Ed25519"], issuer: ISSUER, clockTolerance: LEEWAY_S })).payload;
+      payload = (await jwtVerify(token, opts.keys, { algorithms: ["EdDSA", "Ed25519"], issuer: trust.issuer, clockTolerance: LEEWAY_S })).payload;
     } else {
       if (typeof header.kid !== "string" || !header.kid) throw invalid("The token names no key (kid).");
-      const jwk = await findKey(header.kid, opts);
+      const jwk = await findKey(header.kid, opts, trust);
       const keyAlg = algOfKey(jwk);
       if ((alg === "Ed25519" ? "EdDSA" : alg) !== keyAlg) throw invalid("The token's algorithm is not the algorithm of its key.");
       if (keyAlg === "EdDSA") {
         const key = await importJWK({ kty: "OKP", crv: "Ed25519", x: jwk.x as string }, "EdDSA");
-        payload = (await jwtVerify(token, key, { algorithms: ["EdDSA", "Ed25519"], issuer: ISSUER, clockTolerance: LEEWAY_S })).payload;
+        payload = (await jwtVerify(token, key, { algorithms: ["EdDSA", "Ed25519"], issuer: trust.issuer, clockTolerance: LEEWAY_S })).payload;
       } else {
         const pub = b64urlBytes(jwk.pub as string);
         const signature = b64urlBytes(sig);
@@ -163,7 +236,7 @@ export async function verifyToken(token: string, opts: VerifyOptions = {}): Prom
         payload = jsonPart(p, "payload");
       }
     }
-    checkClaims(payload);
+    checkClaims(payload, trust.issuer);
     const claims = payload as unknown as SessionClaims;
     if (opts.applicationId && claims.app !== opts.applicationId) {
       throw new FoxLoginError({ status: 401, code: "wrong_application", message: "The token belongs to another application." });
@@ -261,7 +334,15 @@ export interface AdminOptions {
   apiKey?: string;
   /** Same as `apiKey`; reads well with `process.env.FOXLOGIN_SECRET_KEY`. Wins when both are set. */
   secretKey?: string;
+  /**
+   * Management API host instead of the discovery document's `management_api` (tests,
+   * self-hosting). The document is then read from this host, whose host is trusted.
+   */
   baseUrl?: string;
+  /** Where to read the discovery document. Default: `baseUrl`, else https://api.foxlogin.app. */
+  discoveryUrl?: string;
+  /** Extra hosts the discovery document may name (see the README, "Hosts and paths"). */
+  allowedHosts?: string[];
   fetch?: typeof fetch;
 }
 
@@ -270,9 +351,10 @@ export interface AdminOptions {
  * or an organization API key (`fk_live_…`) for all applications.
  */
 export class FoxLoginAdmin {
-  private readonly base: string;
+  private readonly base: string | null;
   private readonly key: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly discovery: Discovery;
 
   constructor(opts: AdminOptions) {
     const key = opts.secretKey ?? opts.apiKey;
@@ -284,12 +366,34 @@ export class FoxLoginAdmin {
       });
     }
     this.key = key;
-    this.base = (opts.baseUrl ?? `${ISSUER}`).replace(/\/$/, "");
+    this.base = opts.baseUrl ? opts.baseUrl.replace(/\/+$/, "") : null;
     this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
+    this.discovery = serverDiscovery({ discoveryUrl: opts.discoveryUrl, baseUrl: this.base ?? undefined, allowedHosts: opts.allowedHosts, fetch: opts.fetch });
   }
 
-  private call<T>(method: string, path: string, body?: unknown): Promise<T> {
-    return request<T>(this.fetchImpl, `${this.base}/v1${path}`, { method, headers: { authorization: `Bearer ${this.key}` }, body });
+  /** The discovery document in use (see `FoxLogin.getDiscovery`). */
+  getDiscovery(): Promise<DiscoveryDocument> {
+    return this.discovery.get();
+  }
+
+  /**
+   * Sends any Management API operation of the discovery document by its name (`operationId`
+   * in the API reference), also one newer than this package, with the key as Bearer:
+   * `admin.request("users.sessions.revoke_all", { params: { app_id, user_id } })`. `{name}`
+   * placeholders of the path come from `params`. Throws `FoxLoginError` like the typed methods.
+   */
+  async request<T = unknown>(operation: string, opts: RequestOptions = {}): Promise<T> {
+    const doc = await this.discovery.get();
+    const op = operationOf(doc, operation);
+    if (op.server !== "management") {
+      throw new FoxLoginError({ status: 0, code: "wrong_server", message: `"${operation}" is not a Management API operation (server "${op.server}"); end-user operations go through the FoxLogin client.`, retryable: false, details: { server: op.server } });
+    }
+    const host = this.base ?? doc.management_api;
+    return request<T>(this.fetchImpl, `${host}${fillPath(op, opts.params, opts.query)}`, { method: op.method, headers: { authorization: `Bearer ${this.key}` }, body: opts.body });
+  }
+
+  private call<T>(operation: string, params: Record<string, string>, body?: unknown, query?: Record<string, unknown>): Promise<T> {
+    return this.request<T>(operation, { params, body, query });
   }
 
   readonly applications = {
@@ -300,15 +404,15 @@ export class FoxLoginAdmin {
       userCountries?: string[];
       countryRestriction?: { mode: "all" | "only_listed"; countries: string[] };
     }) =>
-      this.call<Application>("POST", "/applications", {
+      this.call<Application>("applications.create", {}, {
         name: input.name,
         region: input.region,
         sector: input.sector,
         user_countries: input.userCountries ?? [],
         country_restriction: input.countryRestriction,
       }),
-    list: () => this.call<{ data: Application[] }>("GET", "/applications"),
-    get: (appId: string) => this.call<Application>("GET", `/applications/${encodeURIComponent(appId)}`),
+    list: () => this.call<{ data: Application[] }>("applications.list", {}),
+    get: (appId: string) => this.call<Application>("applications.get", { app_id: appId }),
   };
 
   readonly users = {
@@ -316,7 +420,7 @@ export class FoxLoginAdmin {
       appId: string,
       input: { email: string; country: string; name?: string; labels?: Labels; password?: string; emailVerified?: boolean },
     ) =>
-      this.call<User>("POST", `/applications/${encodeURIComponent(appId)}/users`, {
+      this.call<User>("users.create", { app_id: appId }, {
         email: input.email,
         country: input.country,
         name: input.name,
@@ -325,7 +429,7 @@ export class FoxLoginAdmin {
         email_verified: input.emailVerified ?? false,
       }),
     get: (appId: string, userId: string) =>
-      this.call<User>("GET", `/applications/${encodeURIComponent(appId)}/users/${encodeURIComponent(userId)}`),
+      this.call<User>("users.get", { app_id: appId, user_id: userId }),
     /**
      * Up to 100 users by ID in one call, from every region, in the order asked. IDs that are
      * not users of the application come back in `not_found`; when a region does not answer,
@@ -333,22 +437,22 @@ export class FoxLoginAdmin {
      */
     batch: (appId: string, ids: string[]) =>
       this.call<{ data: User[]; not_found: string[]; regions_unavailable: string[]; partial: boolean }>(
-        "POST",
-        `/applications/${encodeURIComponent(appId)}/users/batch`,
+        "users.batch",
+        { app_id: appId },
         { ids },
       ),
     /** The user's passkeys, oldest first. No key material. */
     listPasskeys: (appId: string, userId: string) =>
-      this.call<{ data: Passkey[] }>("GET", `/applications/${encodeURIComponent(appId)}/users/${encodeURIComponent(userId)}/passkeys`),
+      this.call<{ data: Passkey[] }>("users.passkeys.list", { app_id: appId, user_id: userId }),
     /** Removes one passkey of the user. Open sessions stay open. */
     deletePasskey: (appId: string, userId: string, passkeyId: string) =>
-      this.call<void>("DELETE", `/applications/${encodeURIComponent(appId)}/users/${encodeURIComponent(userId)}/passkeys/${encodeURIComponent(passkeyId)}`),
+      this.call<void>("users.passkeys.delete", { app_id: appId, user_id: userId, passkey_id: passkeyId }),
   };
 
   /** End-user invitations: email a person a single-use link to become a user. */
   readonly invitations = {
     create: (appId: string, input: InvitationInput) =>
-      this.call<UserInvitation>("POST", `/applications/${encodeURIComponent(appId)}/invitations`, {
+      this.call<UserInvitation>("invitations.create", { app_id: appId }, {
         email: input.email,
         country: input.country,
         name: input.name,
@@ -367,7 +471,7 @@ export class FoxLoginAdmin {
         data: { email: string; status: "created" | "failed"; invitation?: UserInvitation; error?: { code: string; message: string; details?: Record<string, unknown> } }[];
         created: number;
         failed: number;
-      }>("POST", `/applications/${encodeURIComponent(appId)}/invitations/bulk`, {
+      }>("invitations.create_bulk", { app_id: appId }, {
         emails: input.emails,
         country: input.country,
         labels: input.labels,
@@ -377,38 +481,35 @@ export class FoxLoginAdmin {
       }),
     /** Invitations from every region, newest first. */
     list: (appId: string, query: { status?: UserInvitation["status"]; email?: string; limit?: number; cursor?: string } = {}) => {
-      const q = new URLSearchParams();
-      for (const [k, v] of Object.entries(query)) if (v !== undefined && v !== null) q.set(k, String(v));
-      const qs = q.toString();
       return this.call<{
         data: UserInvitation[];
         next_cursor: string | null;
         partial: boolean;
         regions_unavailable: string[];
         counts: { pending: number; accepted: number; revoked: number; expired: number };
-      }>("GET", `/applications/${encodeURIComponent(appId)}/invitations${qs ? `?${qs}` : ""}`);
+      }>("invitations.list", { app_id: appId }, undefined, query);
     },
     get: (appId: string, invitationId: string) =>
-      this.call<UserInvitation>("GET", `/applications/${encodeURIComponent(appId)}/invitations/${encodeURIComponent(invitationId)}`),
+      this.call<UserInvitation>("invitations.get", { app_id: appId, invitation_id: invitationId }),
     /** The link stops working at once. An accepted invitation is `409 invitation_not_pending`. */
     revoke: (appId: string, invitationId: string) =>
-      this.call<UserInvitation>("POST", `/applications/${encodeURIComponent(appId)}/invitations/${encodeURIComponent(invitationId)}/revoke`),
+      this.call<UserInvitation>("invitations.revoke", { app_id: appId, invitation_id: invitationId }),
     /** Emails a new token and starts the expiry period again. */
     resend: (appId: string, invitationId: string) =>
-      this.call<UserInvitation>("POST", `/applications/${encodeURIComponent(appId)}/invitations/${encodeURIComponent(invitationId)}/resend`),
+      this.call<UserInvitation>("invitations.resend", { app_id: appId, invitation_id: invitationId }),
   };
 
   /** Social login providers of an application: Google, Microsoft, GitHub, Apple. */
   readonly providers = {
-    list: (appId: string) => this.call<{ data: Provider[] }>("GET", `/applications/${encodeURIComponent(appId)}/providers`),
+    list: (appId: string) => this.call<{ data: Provider[] }>("applications.providers.list", { app_id: appId }),
     get: (appId: string, provider: SocialProvider) =>
-      this.call<Provider>("GET", `/applications/${encodeURIComponent(appId)}/providers/${encodeURIComponent(provider)}`),
+      this.call<Provider>("applications.providers.get", { app_id: appId, provider }),
     /**
      * Turns a provider on or off and stores the application's own client for it. Only the
      * fields sent change. Secrets are stored encrypted and never returned.
      */
     update: (appId: string, provider: SocialProvider, input: { enabled?: boolean; mode?: "platform" | "custom"; credentials?: ProviderCredentials }) =>
-      this.call<Provider>("PUT", `/applications/${encodeURIComponent(appId)}/providers/${encodeURIComponent(provider)}`, {
+      this.call<Provider>("applications.providers.set", { app_id: appId, provider }, {
         enabled: input.enabled,
         mode: input.mode,
         credentials: input.credentials && {

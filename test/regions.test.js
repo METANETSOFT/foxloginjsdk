@@ -19,6 +19,7 @@ function twoRegions({ wrongRegion = false } = {}) {
   const calls = [];
   const json = (status, body) => new Response(status === 204 ? null : JSON.stringify(body), { status });
   const fn = async (url, init = {}) => {
+    if (new URL(url).pathname === "/.well-known/foxlogin-configuration") return new Response("{}", { status: 404 }); // a server without discovery: the built-ins
     const u = new URL(url);
     const auth = init.headers?.authorization;
     const body = init.body ? JSON.parse(init.body) : undefined;
@@ -130,6 +131,7 @@ test("a call after sign-in that reaches the wrong region follows 409 wrong_regio
 test("an EU account with a baseUrl override stays on that host", async () => {
   const calls = [];
   const f = async (url, init = {}) => {
+      if (new URL(url).pathname === "/.well-known/foxlogin-configuration") return new Response("{}", { status: 404 }); // a server without discovery: the built-ins
     calls.push(new URL(url).origin);
     return new Response(JSON.stringify({ secret: "S", otpauth_url: "otpauth://x" }), { status: 200 });
   };

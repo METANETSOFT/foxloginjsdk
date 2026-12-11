@@ -17,6 +17,7 @@ const fixture = JSON.parse(readFileSync(new URL("./fixtures/rfc9964-ml-dsa-44.js
 function mockFetch(routes) {
   const calls = [];
   const fn = async (url, init = {}) => {
+    if (new URL(url).pathname === "/.well-known/foxlogin-configuration") return new Response("{}", { status: 404 }); // a server without discovery: the built-ins
     const u = new URL(url);
     calls.push({ url, host: u.host, path: u.pathname, query: u.searchParams, init, body: init.body ? JSON.parse(init.body) : undefined });
     const r = routes[u.pathname];
