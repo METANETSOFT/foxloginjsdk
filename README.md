@@ -314,7 +314,7 @@ const app = await org.applications.create({ name: "Anka Market", region: "TR" })
 
 Keep both keys on your server. Never ship them to a browser or app.
 
-`verifyToken` accepts tokens issued by `https://api.foxlogin.app` and signed with EdDSA
+`verifyToken` accepts tokens issued by the deployment's issuer (`https://api.foxlogin.app`) and signed with EdDSA
 (Ed25519) or ML-DSA-44 (the post-quantum algorithm an application can choose with `token_alg`).
 It picks the public key by the token's `kid`, refuses a token whose `alg` is not that key's
 algorithm, caches the keys for an hour and fetches them again when it sees a new key id.
@@ -341,6 +341,48 @@ await fox.invitations.revoke("app_…", "inv_tr_…");
 await fox.providers.update("app_…", "github", { enabled: true, credentials: { clientId: "…", clientSecret: process.env.GITHUB_CLIENT_SECRET! } });
 await fox.users.deletePasskey("app_…", "usr_…", "psk_…");
 ```
+
+## Hosts and paths: the discovery document
+
+The SDK does not hard-code where Fox Login's servers are. On first use it reads the
+deployment's discovery document, `GET /.well-known/foxlogin-configuration` (which regions exist,
+their hosts, the key sets, and the method, path and kind of server of every operation), and
+sends every call where the document says. A region or path added after this package was
+released is used without updating it.
+
+- **Cache.** The document is kept in memory (and, in the browser client, in the session
+  `storage`) for its `max-age` (5 minutes); after that calls use the copy while it is
+  revalidated in the background. On a server the SDK sends `If-None-Match` (a `304` keeps the
+  copy); in a browser it lets the browser's HTTP cache revalidate (`If-None-Match` would need a
+  CORS preflight).
+- **Fallback.** When Fox Login cannot be reached, or answers something that is not a usable
+  document, calls go on with the last good copy, and without one with the built-in hosts and
+  paths (today's). Discovery never fails a sign-in by itself.
+- **Host check.** A document is used only when every host in it is `https` on `foxlogin.app`
+  or a name under it. Anything else (a tampered or misconfigured document) is ignored and the
+  last good copy stays in use.
+- **Override (tests, self-hosting, staging).** `baseUrl` (client) / `baseUrl` (admin) reads the
+  document from that host and trusts that host name; `discoveryUrl` reads it from another
+  address; `allowedHosts: ["auth.example.com", "http://localhost:8081"]` lets the document name
+  other hosts. `http` is accepted only for `localhost`, `127.0.0.1` and `::1`, and only when
+  allowed this way. `regionHosts` still pins a region's host.
+
+```ts
+const fox = new FoxLogin({ publishableKey: "pk_live_eu_…", baseUrl: "http://localhost:8081" });
+const doc = await fox.getDiscovery(); // the document in use (or the built-ins)
+
+// Any operation by its name (operationId in the API reference), also one newer than the package:
+await fox.request("client.sessions.list");                                 // signed-in user's region
+const url = await fox.operationUrl("oauth.start", { params: { provider: "github" } }); // a page to open
+
+const admin = new FoxLoginAdmin({ secretKey: process.env.FOXLOGIN_SECRET_KEY! });
+await admin.request("users.sessions.revoke_all", { params: { app_id: "app_…", user_id: "usr_…" } });
+```
+
+`request` fills the `{name}` placeholders of the path from `params` (URL-encoded), adds `query`,
+sends `body` as JSON and throws `FoxLoginError` like the typed methods. `verifyToken` uses the
+document too: the key sets of every region (`jwks_uris`) and its `issuer`; `jwksUrl`, `jwks` and
+`issuer` still override them.
 
 ## Errors
 
