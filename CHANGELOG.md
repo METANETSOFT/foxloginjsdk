@@ -4,6 +4,15 @@
 
 Pre-release: it follows server features that are not on the production service yet.
 
+- **Calls after sign-in go to the account's region.** Refresh, sign-out, profile, password,
+  sessions, two-factor setup, step-up, passkeys and SMS go to the host of the region the
+  account lives in (the user's `region`, else the token's `rgn`, else the `usr_<region>_` id),
+  whichever host the sign-in went to. Before, a session could keep the entry host (EU) for an
+  account in TR, and those calls were refused (`401 invalid_token`, which also signed out on
+  refresh); with a `baseUrl` override, an account of the entry region was sent to the public
+  host instead of `baseUrl`. A `409 wrong_region` on such a call is followed once and its host
+  remembered. New `accountHost()`: the host for your own calls with `getToken()`.
+
 - **Token verification.** `verifyToken` picks the key by the token's `kid` and accepts
   ML-DSA-44 tokens (FIPS 204, RFC 9964, JWK type `AKP`) next to EdDSA, for applications that
   set `token_alg`. A token whose `alg` is not the algorithm of its key is refused. ML-DSA comes

@@ -38,8 +38,13 @@ export interface FoxLoginOptions {
 export type AuthState = { status: "signed_in"; user: User } | { status: "signed_out" };
 
 interface Stored {
-  /** Host of the user's region: refresh, sign-out, MFA and profile calls go there. */
+  /**
+   * A host a region named for this account with `409 wrong_region` (`host_region` is set
+   * then). Without `host_region` it is the host the sign-in went to, kept only by older
+   * versions, and not used: calls after sign-in go to the host of the account's region.
+   */
   host?: string;
+  host_region?: string;
   user: User;
   refresh_token: string;
   access_token: string;
@@ -117,6 +122,19 @@ function regionOfToken(token: string, prefix: string): string | null {
   return m?.[1] ? m[1].toUpperCase() : null;
 }
 
+/** The `rgn` claim of a JWT access token (read, not verified); null when it has none. */
+function rgnOfToken(token: string | undefined): string | null {
+  const part = token?.split(".")[1];
+  if (!part) return null;
+  try {
+    const json = atob(part.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(part.length / 4) * 4, "="));
+    const rgn = (JSON.parse(json) as { rgn?: unknown }).rgn;
+    return typeof rgn === "string" && rgn.trim() ? rgn.toUpperCase() : null;
+  } catch {
+    return null;
+  }
+}
+
 function unsupportedPasskeys(): FoxLoginError {
   return new FoxLoginError({ status: 0, code: "passkeys_unsupported", message: "This browser does not support passkeys (WebAuthn).", retryable: false });
 }
@@ -183,6 +201,8 @@ export class FoxLogin {
   private refreshing: Promise<string | null> | null = null;
   private listeners = new Set<(s: AuthState) => void>();
   private readonly hostOverrides: Record<string, string>;
+  /** The region of the publishable key (`EU` for `pk_live_eu_…`). */
+  private readonly entryRegion: string;
   private config: Promise<AppConfig> | null = null;
   /** Email → host of its region (from sign-up or `locate`), so codes are checked where they were sent. */
   private emailHosts = new Map<string, string>();
@@ -196,6 +216,7 @@ export class FoxLogin {
     this.storage = opts.storage ?? memoryStorage();
     this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
     this.storageKey = `foxlogin:${opts.publishableKey.slice(0, 24)}`;
+    this.entryRegion = (/^pk_(?:live|test)_([a-z]{2})_/.exec(opts.publishableKey)?.[1] ?? "").toUpperCase();
     this.hostOverrides = Object.fromEntries(Object.entries(opts.regionHosts ?? {}).map(([k, v]) => [k.toUpperCase(), v.replace(/\/$/, "")]));
     this.loaded = this.load();
   }
@@ -263,10 +284,62 @@ export class FoxLogin {
     return host;
   }
 
+  /**
+   * The region the signed-in account lives in: the user's `region`, else the `rgn` claim of the
+   * access token, else the region in the user id (`usr_tr_…`). Null when none names one.
+   */
+  private accountRegion(s: Stored): string | null {
+    const fromUser = typeof s.user?.region === "string" && s.user.region.trim() ? s.user.region : null;
+    return (fromUser ?? rgnOfToken(s.access_token) ?? regionOfToken(s.user?.id ?? "", "usr"))?.toUpperCase() ?? null;
+  }
+
+  /**
+   * Host of the region the signed-in account lives in: every call after sign-in (refresh,
+   * sign-out, profile, password, sessions, MFA, step-up, passkeys, SMS) goes there, whichever
+   * host the sign-in went to. The entry host when signed out.
+   */
   private async sessionHost(): Promise<string> {
+    await this.loaded;
     const s = this.session;
     if (!s) return this.baseUrl;
-    return s.host ?? (await this.hostOf(s.user.region));
+    if (s.host && s.host_region) return s.host;
+    const region = this.accountRegion(s);
+    if (!region) return s.host ?? this.baseUrl;
+    if (this.hostOverrides[region]) return this.hostOverrides[region];
+    // The entry region's host is `baseUrl` (which may be overridden for tests or self-hosting).
+    if (region === this.entryRegion) return this.baseUrl;
+    return this.hostOf(region);
+  }
+
+  /**
+   * The host of the region the signed-in user's account lives in (the entry host when signed
+   * out). For your own calls to the end-user API with `getToken()`.
+   */
+  accountHost(): Promise<string> {
+    return this.sessionHost();
+  }
+
+  /** Remembers the host a `409 wrong_region` named for the signed-in account. */
+  private async learnHost(e: FoxLoginError): Promise<string | null> {
+    if (!(e.code === "wrong_region" && typeof e.details.host === "string")) return null;
+    const region = String(e.details.region ?? "").toUpperCase();
+    const host = this.hostOverrides[region] ?? e.details.host.replace(/\/$/, "");
+    if (this.session) {
+      this.session = { ...this.session, host, host_region: region || "?" };
+      await this.storage.set(this.storageKey, JSON.stringify(this.session));
+    }
+    return host;
+  }
+
+  /** A call after sign-in at the account's host; follows one `409 wrong_region`. */
+  private async atAccountHost<T>(path: string, init: { method: string; headers: Record<string, string>; body?: unknown }): Promise<T> {
+    try {
+      return await request<T>(this.fetchImpl, `${await this.sessionHost()}${path}`, init);
+    } catch (e) {
+      const next = e instanceof FoxLoginError ? await this.learnHost(e) : null;
+      if (!next) throw e;
+      return request<T>(this.fetchImpl, `${next}${path}`, init);
+    }
   }
 
   private post<T>(path: string, body: unknown, host: string = this.baseUrl): Promise<T> {
@@ -278,7 +351,8 @@ export class FoxLogin {
   }
 
   private async save(user: User, t: TokenPair, host?: string): Promise<void> {
-    this.session = { host: host ?? this.session?.host, user, refresh_token: t.refresh_token, access_token: t.access_token, expires_at: Date.now() + t.expires_in * 1000, session_id: t.session_id ?? this.session?.session_id };
+    const keep = host === undefined && this.session ? { host: this.session.host, host_region: this.session.host_region } : { host };
+    this.session = { ...keep, user, refresh_token: t.refresh_token, access_token: t.access_token, expires_at: Date.now() + t.expires_in * 1000, session_id: t.session_id ?? this.session?.session_id };
     await this.storage.set(this.storageKey, JSON.stringify(this.session));
     this.emit();
   }
@@ -450,7 +524,7 @@ export class FoxLogin {
     if (mfaToken) return this.post<T>(path, { ...body, mfa_token: mfaToken }, this.mfaHosts.get(mfaToken) ?? this.baseUrl);
     const token = await this.getToken();
     if (!token) throw new FoxLoginError({ status: 401, code: "signed_out", message: "Sign in first.", retryable: false });
-    return request<T>(this.fetchImpl, `${await this.sessionHost()}${path}`, { method: "POST", headers: { "x-fox-publishable-key": this.key, authorization: `Bearer ${token}` }, body });
+    return this.atAccountHost<T>(path, { method: "POST", headers: { "x-fox-publishable-key": this.key, authorization: `Bearer ${token}` }, body });
   }
 
   /**
@@ -533,7 +607,7 @@ export class FoxLogin {
     const s = this.session;
     if (!s) return null;
     try {
-      const t = await this.post<TokenPair>("/v1/client/token", { refresh_token: s.refresh_token }, await this.sessionHost());
+      const t = await this.atAccountHost<TokenPair>("/v1/client/token", { method: "POST", headers: { "x-fox-publishable-key": this.key }, body: { refresh_token: s.refresh_token } });
       await this.save(s.user, t);
       return t.access_token;
     } catch (e) {
@@ -774,7 +848,7 @@ export class FoxLogin {
   async getProfile(): Promise<User> {
     const token = await this.getToken();
     if (!token) throw new FoxLoginError({ status: 401, code: "signed_out", message: "Sign in first.", retryable: false });
-    const u = await request<User>(this.fetchImpl, `${await this.sessionHost()}/v1/client/profile`, { method: "GET", headers: { authorization: `Bearer ${token}` } });
+    const u = await this.atAccountHost<User>("/v1/client/profile", { method: "GET", headers: { "x-fox-publishable-key": this.key, authorization: `Bearer ${token}` } });
     await this.updateStoredUser(u);
     return u;
   }
@@ -787,7 +861,7 @@ export class FoxLogin {
   async updateProfile(input: { name?: string | null; profile?: Record<string, unknown> }): Promise<User> {
     const token = await this.getToken();
     if (!token) throw new FoxLoginError({ status: 401, code: "signed_out", message: "Sign in first.", retryable: false });
-    const u = await request<User>(this.fetchImpl, `${await this.sessionHost()}/v1/client/profile`, { method: "PATCH", headers: { authorization: `Bearer ${token}` }, body: input });
+    const u = await this.atAccountHost<User>("/v1/client/profile", { method: "PATCH", headers: { "x-fox-publishable-key": this.key, authorization: `Bearer ${token}` }, body: input });
     await this.updateStoredUser(u);
     return u;
   }
@@ -809,7 +883,7 @@ export class FoxLogin {
   private async authed<T>(method: string, path: string, body?: unknown): Promise<T> {
     const token = await this.getToken();
     if (!token) throw new FoxLoginError({ status: 401, code: "signed_out", message: "Sign in first.", retryable: false });
-    return request<T>(this.fetchImpl, `${await this.sessionHost()}${path}`, { method, headers: { "x-fox-publishable-key": this.key, authorization: `Bearer ${token}` }, body });
+    return this.atAccountHost<T>(path, { method, headers: { "x-fox-publishable-key": this.key, authorization: `Bearer ${token}` }, body });
   }
 
   /**

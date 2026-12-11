@@ -41,8 +41,9 @@ Sessions live in memory by default. To keep users signed in across reloads, pass
 You never pick a region. Each user is stored in the region of the country they choose at
 sign-up (Türkiye → TR, every other country → EU), and the SDK sends every call to the right
 place: sign-up to the country's region, sign-in and codes to the region that has the address,
-session calls (refresh, sign-out, 2FA, profile) to the user's region. Your code is the same
-for every user.
+every call after sign-in (refresh, sign-out, profile, password, sessions, 2FA, step-up,
+passkeys, SMS) to the region the account lives in. Your code is the same for every user. For
+your own calls to the end-user API, `await fox.accountHost()` is that region's host.
 
 ### Check input before sending
 
