@@ -93,9 +93,41 @@ fox.signInWithProvider({ provider: "github", redirectUri: "https://your.app/auth
 
 ```ts
 await fox.sendMagicLink({ email, redirectUri: "https://your.app/auth/callback" }); // { status: "link_sent" }
-// On the callback page (also when the link opens on another device):
+// On the callback page:
 const r = await fox.handleRedirect();
+if (r?.status === "link_other_browser") {
+  // The link is fine, but this browser did not ask for it. Show: "Open the link in the
+  // browser where you asked for it, or enter the six-digit code from the same email there."
+}
+// In the browser that asked, when the email was opened on another device:
+await fox.signInWithMagicLinkCode({ email, code: "482913" });
 ```
+
+A link only signs in the browser that asked for it (PKCE, S256). `sendMagicLink` makes the
+verifier, keeps it in `localStorage` for 15 minutes (the tab the email opens can read it) and
+sends its challenge; `handleRedirect` sends the verifier back. Outside a browser the client
+instance keeps it. To keep it yourself, pass `codeChallenge` from `createPkce()` to
+`sendMagicLink` and `codeVerifier` to `signInWithMagicLink` / `signInWithMagicLinkCode`.
+
+### A social sign-in for an address that already has an account
+
+When the provider account's email belongs to an existing user that it is not linked to,
+nobody is signed in and `handleRedirect` resolves to `link_required`. The person shows the
+existing account is theirs in one of two ways:
+
+```ts
+const r = await fox.handleRedirect();
+if (r?.status === "link_required") {
+  // 1. A code to the address of the existing account:
+  await fox.sendLinkCode({ ticket: r.ticket, region: r.region });   // { status: "code_sent" }
+  await fox.linkAccount({ ticket: r.ticket, region: r.region, code }); // signed in, linked
+  // 2. Or, when this browser is already signed in to that account, the session is the proof:
+  await fox.linkAccount({ ticket: r.ticket, region: r.region });
+}
+```
+
+A wrong code throws `invalid_code` and the ticket stays usable (15 minutes, 5 tries per code,
+3 codes); a session of another user throws `not_this_account`.
 
 ### Passkeys
 
@@ -171,6 +203,10 @@ await fox.confirmPasswordResetLink({ token, password });   // signed in
 ```ts
 await fox.stepUp({ password });      // or { code } from the authenticator app
 const token = await fox.getToken();  // carries a fresh auth_time
+
+// With the phone as the second factor:
+await fox.sendStepUpSmsCode();                 // { status: "code_sent" }
+await fox.stepUp({ code, factor: "sms" });
 ```
 
 ### Sign in with an SMS code
@@ -234,6 +270,25 @@ const me = await fox.getProfile();
 await fox.updateProfile({ name: "Ece", profile: { username: "ece" } }); // only "user can edit" fields
 ```
 
+### Account security: password, sessions, two-factor status
+
+```ts
+const me = await fox.getProfile();
+me.has_password;                 // false for an account that only signs in with a provider, a code or a passkey
+me.two_factor;                   // { enabled, factors: ["totp", "passkey"], totp, sms, passkeys: 2, required, passed }
+
+await fox.changePassword({ currentPassword, newPassword });  // { sessionsRevoked: 2 }: other sessions end, this one stays
+await fox.changePassword({ newPassword });                   // an account without a password; needs a recent sign-in or stepUp
+
+const sessions = await fox.listSessions();   // [{ id, current, method, ip, user_agent, created_at, last_active_at, expires_at }]
+await fox.revokeSession({ id });             // ending the current one signs out here too
+await fox.revokeOtherSessions();             // { revoked: 3 }
+```
+
+`changePassword` throws `current_password_required`, `invalid_credentials` (wrong current
+password; the fifth wrong try in 24 hours ends the session and the client signs out),
+`weak_password`, or `reauthentication_required`.
+
 ## On your server: check tokens and manage users
 
 ```ts
@@ -291,6 +346,30 @@ await fox.users.deletePasskey("app_…", "usr_…", "psk_…");
 Every failure throws `FoxLoginError` with `status`, `code` (`invalid_credentials`,
 `invalid_code`, `rate_limited`, `email_exists`, `country_not_allowed`, …), `message`,
 `retryable` and `retryAfter` (seconds).
+
+`refusalOf(e)` gives the refusals a screen usually has its own text for as a typed value, and
+`null` for everything else:
+
+```ts
+import { refusalOf } from "foxlogin";
+
+try {
+  await fox.registerPasskey();
+} catch (e) {
+  const r = refusalOf(e);
+  switch (r?.code) {
+    case "reauthentication_required": // r.secondFactor, r.maxAgeSeconds → ask, stepUp, repeat
+    case "second_factor_not_passed":  // sign in again with the second step
+    case "sign_ups_paused":           // the application takes no new users right now
+    case "mfa_locked":                // r.retryAfter seconds
+    case "too_many_wrong_codes":      // r.retryAfter seconds
+    case "sms_limit_reached":         // r.retryAfter seconds (to the next day)
+      break;
+    default:
+      throw e;
+  }
+}
+```
 
 ## Other languages
 

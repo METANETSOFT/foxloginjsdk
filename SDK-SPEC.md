@@ -139,12 +139,22 @@ All additions; nothing above changes its meaning. Names are the JavaScript ones.
 | `startPasswordReset({email, redirectUrl?})` | `POST /v1/client/password_reset` | body `redirect_url`; `code_sent` or `link_sent` |
 | `checkPasswordResetLink({token})` | `POST /v1/client/password_reset/link/check` | host of the region in the token (`prt_tr_…`); `{"status":"valid"}` |
 | `confirmPasswordResetLink({token, password})` | `POST /v1/client/password_reset/link/confirm` | sign-in result |
-| `stepUp({password} or {code})` | `POST /v1/client/step_up` (Bearer) | returns `auth_time`, `amr`, `mfa`; the SDK replaces the stored access token and its expiry, keeps the refresh token |
+| `stepUp({password} or {code, factor?})` | `POST /v1/client/step_up` (Bearer) | `factor` (`totp`, `sms`) is sent only when given; returns `auth_time`, `amr`, `mfa`; the SDK replaces the stored access token and its expiry, keeps the refresh token |
 | `lookupInvitation({token})` | `POST /v1/client/invitations/lookup` | host of the region in the token (`fit_tr_…`), follows one `wrong_region` |
 | `acceptInvitation({token, password?, name?, profile?})` | `POST /v1/client/invitations/accept` | sign-in result |
 | `oauthSignInUrl({provider, redirectUri, state?, country?})` | `GET /v1/oauth/{provider}/start` | `google`, `microsoft`, `github`, `apple`; the return is handled like Google's |
-| `sendMagicLink({email, redirectUri})` | `POST /v1/client/sign_in/magic_link` | body `redirect_uri`; `202 link_sent` |
-| `signInWithMagicLink({token, region?})` | `POST /v1/client/sign_in/magic_link/verify` | `fox_magic` and `fox_region` of the link; no state check (the link may open elsewhere) |
+| `sendMagicLink({email, redirectUri, codeChallenge?})` | `POST /v1/client/sign_in/magic_link` | body `redirect_uri`, `code_challenge`; `202 link_sent`. The SDK makes a PKCE verifier (S256, as `createPkce`), keeps it where the page the link opens can read it (browser: `localStorage`; otherwise the instance) for 15 minutes after the last request, reuses it when asked again, and sends its challenge. With `codeChallenge` the application keeps the verifier and the SDK stores nothing |
+| `signInWithMagicLink({token, region?, codeVerifier?})` | `POST /v1/client/sign_in/magic_link/verify` | `fox_magic` and `fox_region` of the link; body `token` and, when the SDK has one, `code_verifier`; no state check. `400 link_other_browser` is returned as the result `{status: "link_other_browser"}`, not raised: the link stays usable. A sign-in result forgets the kept verifier |
+| `signInWithMagicLinkCode({email, code, codeVerifier?})` | `POST /v1/client/sign_in/magic_link/code` | host of the address; body `email`, `code`, `code_verifier`; sign-in result. Without a live verifier the SDK raises `magic_link_not_started` (status 0) and sends nothing. `400 invalid_code`, `429 too_many_wrong_codes` with `Retry-After` |
+| `handleRedirect(url)` with `fox_status=link_required` | — | result `{status: "link_required", ticket, region}` from `fox_ticket` and `fox_region`; nothing is called. `completeGoogleSignUp` returns the same result when `/v1/client/oauth/complete` answers `{"status":"link_required","ticket","region"}` |
+| `sendLinkCode({ticket, region?})` | `POST /v1/client/oauth/link/start` | host of `region`; body `ticket`; `202 code_sent` |
+| `linkAccount({ticket, region?, code?})` | `POST /v1/client/oauth/link` | host of `region`; with `code`: body `ticket`, `code`, no `Authorization`. Without: body `ticket` and the access token of the current session as Bearer (`signed_out` raised locally when there is none; `403 not_this_account`). Sign-in result |
+| `sendStepUpSmsCode()` | `POST /v1/client/mfa/sms/send` (Bearer) | the code for `stepUp({code, factor: "sms"})` |
+| `getProfile()` | `GET /v1/client/profile` (Bearer) | User plus `has_password` and `two_factor` = `{enabled, factors, totp, sms, passkeys, required, passed}` |
+| `changePassword({currentPassword?, newPassword})` | `POST /v1/client/password` (Bearer) | body `current_password` (only when given), `new_password`; `{"status":"password_changed","sessions_revoked"}` → `{sessionsRevoked}`. On `401 invalid_token` the SDK clears its stored session |
+| `listSessions()` | `GET /v1/client/sessions` (Bearer) | `{"data": [OwnSession]}`; OwnSession = `{id, current, method, ip, user_agent, created_at, last_active_at, expires_at}` |
+| `revokeSession({id})` | `DELETE /v1/client/sessions/{id}` (Bearer) | `204`; when `id` is the stored session's own id the SDK clears its stored session (no sign-out call) |
+| `revokeOtherSessions()` | `POST /v1/client/sessions/revoke_others` (Bearer) | `{"revoked": n}` |
 | `sendMfaSmsCode({mfaToken})` | `POST /v1/client/sign_in/mfa/sms` | then `verifyMfa({mfaToken, code, factor: "sms"})` (`factor` is sent only when given) |
 | `setupSmsMfa({phone, mfaToken?})`, `enableSmsMfa({code, mfaToken?})` | `POST /v1/client/mfa/sms/setup`, `…/enable` | Bearer, or `mfa_token` in the body during `mfa_setup_required`; enable with `mfa_token` also returns the session |
 | `sendSmsMfaCode()`, `removeSmsMfa({code})` | `POST /v1/client/mfa/sms/send`, `…/remove` | Bearer |
@@ -160,6 +170,16 @@ All additions; nothing above changes its meaning. Names are the JavaScript ones.
 platforms with a WebAuthn API may add helpers that run the prompt (`registerPasskey`,
 `signInWithPasskey`, `verifyMfaWithPasskey`); the others expose only the start/finish pairs and the
 application passes the platform's credential JSON through.
+
+**Refusals with facts.** `refusalOf(error)` (or the platform's typed equivalent) turns these
+error codes into a typed value and returns nothing for every other error:
+
+| Code | Status | Facts |
+|---|---|---|
+| `sign_ups_paused` | 403 | — |
+| `reauthentication_required` | 403 | `maxAgeSeconds` (`details.max_age_seconds`, 600 when missing), `secondFactor` (`details.second_factor`) |
+| `second_factor_not_passed` | 403 | — (from the dashboard's API) |
+| `mfa_locked`, `too_many_wrong_codes`, `sms_limit_reached` | 429 | `retryAfter` (seconds, from `Retry-After`; null when missing) |
 
 ### Management client
 

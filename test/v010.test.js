@@ -358,13 +358,16 @@ test("providers: start URLs, the shared return handler, and magic links", async 
   await fox.signOut();
 
   assert.deepEqual(await fox.sendMagicLink({ email: "elif@example.com", redirectUri: "https://a.example/cb" }), { status: "link_sent" });
-  assert.deepEqual(f.calls.at(-1).body, { email: "elif@example.com", redirect_uri: "https://a.example/cb" });
+  const asked = f.calls.at(-1).body;
+  assert.deepEqual({ email: asked.email, redirect_uri: asked.redirect_uri }, { email: "elif@example.com", redirect_uri: "https://a.example/cb" });
+  assert.match(asked.code_challenge, /^[A-Za-z0-9_-]{43}$/);
   assert.equal(f.calls.at(-1).host, "tr.auth.foxlogin.app");
   // The link may open in another browser: a waiting social-sign-in state must not block it.
   fox.signInWithProvider({ provider: "github", redirectUri: "https://a.example/cb" });
   const r = await fox.handleRedirect("https://a.example/cb?fox_magic=fxm_1&fox_region=tr");
   assert.equal(r.status, "signed_in");
-  assert.deepEqual(f.calls.at(-1).body, { token: "fxm_1" });
+  assert.equal(f.calls.at(-1).body.token, "fxm_1");
+  assert.equal(createHash("sha256").update(f.calls.at(-1).body.code_verifier).digest("base64url"), asked.code_challenge);
   assert.equal(f.calls.at(-1).host, "tr.auth.foxlogin.app");
   assert.equal(await fox.getToken(), "at8");
   await assert.rejects(fox.signInWithMagicLink({ token: "fxm_used", region: "tr" }), (e) => e.code === "invalid_link");

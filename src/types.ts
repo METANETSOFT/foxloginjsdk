@@ -14,6 +14,41 @@ export interface User {
   profile?: Record<string, unknown>;
   created_at: string;
   last_sign_in_at: string | null;
+  /** Whether the account has a password. Only on `getProfile` and `updateProfile`. */
+  has_password?: boolean;
+  /** The account's two-factor status. Only on `getProfile` and `updateProfile`. */
+  two_factor?: TwoFactorStatus;
+}
+
+/** Two-factor status of the signed-in user's account and of the session that asked. */
+export interface TwoFactorStatus {
+  /** The account has at least one second factor. */
+  enabled: boolean;
+  /** The factors the account has, of `totp`, `sms`, `passkey`. */
+  factors: MfaFactor[];
+  totp: boolean;
+  sms: boolean;
+  /** How many passkeys the account has. */
+  passkeys: number;
+  /** The application requires two-factor authentication. */
+  required: boolean;
+  /** This session passed a second factor. */
+  passed: boolean;
+}
+
+/** A session of the signed-in user (`listSessions`). Never carries a token. */
+export interface OwnSession {
+  id: string;
+  /** `true` for the session that made the call. */
+  current: boolean;
+  /** How the session was opened: `password`, `email_code`, `google`, `passkey`, … */
+  method: string | null;
+  ip: string | null;
+  user_agent: string | null;
+  created_at: string;
+  /** When the session last got a new access token. */
+  last_active_at: string | null;
+  expires_at: string;
 }
 
 export interface TokenPair {
@@ -81,6 +116,23 @@ export type SignInResult =
   | { status: "signed_in"; user: User }
   | { status: "mfa_required"; mfaToken: string; factors?: MfaFactor[] }
   | { status: "mfa_setup_required"; mfaToken: string; factors?: MfaFactor[] };
+
+/**
+ * A social sign-in whose email address belongs to an existing account that the provider
+ * account is not linked to. Nobody is signed in. Finish with `linkAccount`: with the code
+ * `sendLinkCode` mails to that account, or with a session of that account.
+ */
+export type LinkRequired = { status: "link_required"; ticket: string; region: string | null };
+
+/**
+ * `link_other_browser`: the magic link is good, but this browser did not ask for it. The link
+ * stays usable. Tell the user to open it in the browser where they asked, or to type the
+ * six-digit code from the same email there (`signInWithMagicLinkCode`).
+ */
+export type MagicLinkResult = SignInResult | { status: "link_other_browser" };
+
+/** What `handleRedirect` resolves to for a Fox Login return. */
+export type RedirectResult = MagicLinkResult | LinkRequired | { status: "country_required"; ticket: string } | GoogleProfileRequired;
 
 /** A new Google user must fill in the application's required fields (and maybe the country). */
 export type GoogleProfileRequired = { status: "profile_required"; ticket: string; fields: string[]; country: string | null };

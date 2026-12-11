@@ -27,6 +27,45 @@ export class FoxLoginError extends Error {
   }
 }
 
+/**
+ * The refusals a screen usually has its own text for, with their facts read from the error:
+ *
+ * - `sign_ups_paused` (403): the application takes no new users right now.
+ * - `reauthentication_required` (403): call `stepUp` (with a second-factor code when
+ *   `secondFactor`), then repeat the call within `maxAgeSeconds`.
+ * - `second_factor_not_passed` (403): the account has a second factor and this session did
+ *   not pass it; sign in again with it.
+ * - `mfa_locked`, `too_many_wrong_codes` (429): too many wrong codes; wait `retryAfter` seconds.
+ * - `sms_limit_reached` (429): no more SMS codes today; `retryAfter` seconds to the next day.
+ */
+export type FoxRefusal =
+  | { code: "sign_ups_paused" }
+  | { code: "reauthentication_required"; maxAgeSeconds: number; secondFactor: boolean }
+  | { code: "second_factor_not_passed" }
+  | { code: "mfa_locked"; retryAfter: number | null }
+  | { code: "too_many_wrong_codes"; retryAfter: number | null }
+  | { code: "sms_limit_reached"; retryAfter: number | null };
+
+/** The `FoxRefusal` a caught value stands for; null for every other error (and non-errors). */
+export function refusalOf(e: unknown): FoxRefusal | null {
+  if (!(e instanceof FoxLoginError)) return null;
+  switch (e.code) {
+    case "sign_ups_paused":
+    case "second_factor_not_passed":
+      return { code: e.code };
+    case "reauthentication_required": {
+      const max = e.details.max_age_seconds;
+      return { code: e.code, maxAgeSeconds: typeof max === "number" ? max : 600, secondFactor: e.details.second_factor === true };
+    }
+    case "mfa_locked":
+    case "too_many_wrong_codes":
+    case "sms_limit_reached":
+      return { code: e.code, retryAfter: e.retryAfter !== null && Number.isFinite(e.retryAfter) ? e.retryAfter : null };
+    default:
+      return null;
+  }
+}
+
 type Fetch = typeof fetch;
 
 /** JSON request helper shared by the client and the management API. */

@@ -36,8 +36,35 @@ Pre-release: it follows server features that are not on the production service y
   `users.create` accepts `Labels`. The server sends a list for a label group with
   `selection: multiple`. **Breaking for TypeScript only:** code that reads a label as a
   `string` has to narrow it first (`typeof v === "string"`); nothing changes at run time.
+- **Magic links are bound to the browser that asked (PKCE, S256).** `sendMagicLink` makes a
+  verifier, keeps it (`localStorage` on a page, for 15 minutes after the last request; the
+  client instance elsewhere) and sends `code_challenge`; `signInWithMagicLink` and
+  `handleRedirect` send `code_verifier`. A browser that did not ask gets the result
+  `{ status: "link_other_browser" }` instead of an error. New `signInWithMagicLinkCode({ email,
+  code })` for the six-digit code of the same email. Optional `codeChallenge` / `codeVerifier`
+  for applications that keep the verifier themselves. **Changed at run time:** `sendMagicLink`
+  now sends `code_challenge` (the server requires it) and writes one `localStorage` key
+  (`foxlogin:<key prefix>:magic`).
+- **`link_required`.** `handleRedirect` (and `completeGoogleSignUp`) can resolve to
+  `{ status: "link_required", ticket, region }` when a social sign-in's address belongs to an
+  existing account; before, that return fell through to a failing code exchange. Finish with
+  `sendLinkCode` + `linkAccount({ code })`, or `linkAccount` without a code while signed in to
+  that account.
+- **Step-up with SMS:** `stepUp({ code, factor })` (`factor` is sent only when given) and
+  `sendStepUpSmsCode()`.
+- **Own account:** `changePassword`, `listSessions`, `revokeSession`, `revokeOtherSessions`;
+  `getProfile` / `updateProfile` results carry `has_password` and `two_factor`
+  (`TwoFactorStatus`). New types `OwnSession`, `TwoFactorStatus`.
+- **Typed refusals:** `refusalOf(error)` returns a `FoxRefusal` for `sign_ups_paused`,
+  `reauthentication_required` (`maxAgeSeconds`, `secondFactor`), `second_factor_not_passed`,
+  `mfa_locked`, `too_many_wrong_codes` and `sms_limit_reached` (`retryAfter`), else `null`.
+  `FoxLoginError` itself is unchanged.
+- **Breaking for TypeScript only:** the result types widened. `signInWithMagicLink` returns
+  `MagicLinkResult` (adds `link_other_browser`), `handleRedirect` returns `RedirectResult |
+  null` (adds `link_other_browser` and `link_required`), `completeGoogleSignUp` returns
+  `SignInResult | LinkRequired`. Code that switches over every `status` needs the new cases.
 
-Not changed: every existing call and result at run time. `verifyToken` now also refuses a token without a
+Not changed: every other existing call and result at run time. `verifyToken` now also refuses a token without a
 `kid` or without `sub` (Fox Login never issued such tokens).
 
 ## 0.9.0 — 2026-12-04

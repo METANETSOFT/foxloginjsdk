@@ -1,5 +1,5 @@
 import { FoxLoginError, request } from "./errors.js";
-import type { GoogleProfileRequired, InvitationInfo, MfaRequired, Passkey, PasskeyChallenge, Session, SignInResult, SocialProvider, StepUpResult, TokenPair, User } from "./types.js";
+import type { InvitationInfo, LinkRequired, MagicLinkResult, MfaRequired, OwnSession, Passkey, PasskeyChallenge, RedirectResult, Session, SignInResult, SocialProvider, StepUpResult, TokenPair, User } from "./types.js";
 import { isValidEmail, normalizePhone } from "./validate.js";
 
 /** Where the session (refresh token and user) is kept between page loads. */
@@ -80,8 +80,32 @@ export async function createPkce(): Promise<{ codeVerifier: string; codeChalleng
   const raw = new Uint8Array(32);
   globalThis.crypto.getRandomValues(raw);
   const codeVerifier = b64url(raw);
-  const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(codeVerifier));
-  return { codeVerifier, codeChallenge: b64url(new Uint8Array(digest)) };
+  return { codeVerifier, codeChallenge: await s256(codeVerifier) };
+}
+
+/** base64url (no padding) of the SHA-256 of a PKCE verifier. */
+async function s256(verifier: string): Promise<string> {
+  return b64url(new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))));
+}
+
+/** A magic link lives 15 minutes; its verifier is kept that long after the last request. */
+const MAGIC_LIFE_MS = 15 * 60_000;
+
+type WebStore = { getItem(k: string): string | null; setItem(k: string, v: string): void; removeItem(k: string): void };
+
+/**
+ * Where a page keeps the magic-link verifier: `localStorage`, which the tab the email opens
+ * shares with the tab that asked; `sessionStorage` where there is no page. Null outside a
+ * browser (the instance keeps it then) and when storage is blocked.
+ */
+function webStore(): WebStore | null {
+  const g = globalThis as { document?: unknown; localStorage?: WebStore; sessionStorage?: WebStore };
+  try {
+    if (g.document && g.localStorage) return g.localStorage;
+    return g.sessionStorage ?? null;
+  } catch {
+    return null;
+  }
 }
 
 /** The hosted pages Fox Login serves for an application. */
@@ -163,6 +187,8 @@ export class FoxLogin {
   /** Email → host of its region (from sign-up or `locate`), so codes are checked where they were sent. */
   private emailHosts = new Map<string, string>();
   private mfaHosts = new Map<string, string>();
+  /** The magic-link verifier, where there is no web storage to keep it in. */
+  private magic: string | null = null;
 
   constructor(opts: FoxLoginOptions) {
     this.key = opts.publishableKey;
@@ -290,7 +316,11 @@ export class FoxLogin {
   }
 
   private async completeSignIn(path: string, body: unknown, host: string = this.baseUrl): Promise<SignInResult> {
-    const r = await this.post<Session | MfaRequired>(path, body, host);
+    return this.finishSignIn(await this.post<Session | MfaRequired>(path, body, host), host);
+  }
+
+  /** Stores the session a sign-in step answered with, or hands on the second step it asks for. */
+  private async finishSignIn(r: Session | MfaRequired, host: string): Promise<SignInResult> {
     if ("status" in r && (r.status === "mfa_required" || r.status === "mfa_setup_required")) {
       this.mfaHosts.set(r.mfa_token, host);
       return { status: r.status, mfaToken: r.mfa_token, ...(Array.isArray(r.factors) ? { factors: r.factors } : {}) };
@@ -561,18 +591,122 @@ export class FoxLogin {
     globalThis.location.assign(this.oauthSignInUrl({ ...input, state }));
   }
 
+  private get magicKey(): string {
+    return `${this.storageKey}:magic`;
+  }
+
+  /** The verifier of the magic links this browser asked for; null when none is live. */
+  private readMagic(): string | null {
+    const store = webStore();
+    let raw: string | null = this.magic;
+    try {
+      if (store) raw = store.getItem(this.magicKey);
+    } catch {
+      raw = this.magic;
+    }
+    if (!raw) return null;
+    try {
+      const kept = JSON.parse(raw) as { v?: unknown; at?: unknown };
+      if (typeof kept.v === "string" && typeof kept.at === "number" && Date.now() - kept.at < MAGIC_LIFE_MS) return kept.v;
+    } catch {
+      /* not ours: treated as none */
+    }
+    return null;
+  }
+
+  private writeMagic(verifier: string | null): void {
+    const raw = verifier === null ? null : JSON.stringify({ v: verifier, at: Date.now() });
+    this.magic = raw;
+    try {
+      const store = webStore();
+      if (raw === null) store?.removeItem(this.magicKey);
+      else store?.setItem(this.magicKey, raw);
+    } catch {
+      /* storage blocked: the instance keeps it */
+    }
+  }
+
   /**
    * Emails a sign-in link to `redirectUri` (one of the application's redirect URLs) with
    * `fox_magic` and `fox_region` added. Always resolves to `{status: "link_sent"}`. The link
-   * works once, for 15 minutes, on any device; `handleRedirect` on that page signs in.
+   * works once, for 15 minutes, and only in the browser that asked: the SDK makes a PKCE
+   * verifier (S256), keeps it (`localStorage` on a page, so the tab the email opens finds it)
+   * and sends its challenge. `handleRedirect` on that page signs in. Asking again keeps the
+   * verifier, so an earlier link still works. The email also carries a six-digit code for
+   * `signInWithMagicLinkCode`.
+   *
+   * `codeChallenge`: for an application that keeps the verifier itself (see `createPkce`);
+   * the SDK then stores nothing and the verifier is passed to the sign-in call.
    */
-  async sendMagicLink(input: { email: string; redirectUri: string }): Promise<{ status: "link_sent" }> {
-    return this.post("/v1/client/sign_in/magic_link", { email: input.email, redirect_uri: input.redirectUri }, await this.hostForEmail(input.email));
+  async sendMagicLink(input: { email: string; redirectUri: string; codeChallenge?: string }): Promise<{ status: "link_sent" }> {
+    const host = await this.hostForEmail(input.email);
+    let challenge = input.codeChallenge;
+    if (!challenge) {
+      const verifier = this.readMagic() ?? (await createPkce()).codeVerifier;
+      this.writeMagic(verifier);
+      challenge = await s256(verifier);
+    }
+    return this.post("/v1/client/sign_in/magic_link", { email: input.email, redirect_uri: input.redirectUri, code_challenge: challenge }, host);
   }
 
-  /** Signs in with the `fox_magic` token of a magic link, at the region `fox_region` names. */
-  async signInWithMagicLink(input: { token: string; region?: string | null }): Promise<SignInResult> {
-    return this.completeSignIn("/v1/client/sign_in/magic_link/verify", { token: input.token }, input.region ? await this.hostOf(input.region) : this.baseUrl);
+  /**
+   * Signs in with the `fox_magic` token of a magic link, at the region `fox_region` names,
+   * with the verifier `sendMagicLink` kept (or `codeVerifier`). In a browser that did not ask
+   * for the link it resolves to `{status: "link_other_browser"}`: nobody is signed in and the
+   * link stays usable.
+   */
+  async signInWithMagicLink(input: { token: string; region?: string | null; codeVerifier?: string }): Promise<MagicLinkResult> {
+    const verifier = input.codeVerifier ?? this.readMagic();
+    const host = input.region ? await this.hostOf(input.region) : this.baseUrl;
+    let r: SignInResult;
+    try {
+      r = await this.completeSignIn("/v1/client/sign_in/magic_link/verify", { token: input.token, ...(verifier ? { code_verifier: verifier } : {}) }, host);
+    } catch (e) {
+      if (e instanceof FoxLoginError && e.code === "link_other_browser") return { status: "link_other_browser" };
+      throw e;
+    }
+    if (!input.codeVerifier) this.writeMagic(null);
+    return r;
+  }
+
+  /**
+   * Magic link opened on another device: the six-digit code from the same email, typed into
+   * the browser that asked, signs that browser in. Throws `magic_link_not_started` (nothing is
+   * sent) when this browser has no live verifier, `invalid_code` for a wrong code and
+   * `too_many_wrong_codes` (wait `retryAfter` seconds; the link itself keeps working).
+   */
+  async signInWithMagicLinkCode(input: { email: string; code: string; codeVerifier?: string }): Promise<SignInResult> {
+    const verifier = input.codeVerifier ?? this.readMagic();
+    if (!verifier) {
+      throw new FoxLoginError({ status: 0, code: "magic_link_not_started", message: "This browser did not ask for a sign-in link, or asked more than 15 minutes ago. Send a new link.", retryable: false });
+    }
+    const r = await this.completeSignIn("/v1/client/sign_in/magic_link/code", { email: input.email, code: input.code, code_verifier: verifier }, await this.hostForEmail(input.email));
+    if (!input.codeVerifier) this.writeMagic(null);
+    return r;
+  }
+
+  /**
+   * `link_required`, way 1, step 1: emails a six-digit code to the address of the existing
+   * account (never to one you send). `region` is the one that came with the ticket.
+   */
+  async sendLinkCode(input: { ticket: string; region?: string | null }): Promise<{ status: "code_sent" }> {
+    return this.post("/v1/client/oauth/link/start", { ticket: input.ticket }, input.region ? await this.hostOf(input.region) : this.baseUrl);
+  }
+
+  /**
+   * Finishes `link_required`: links the provider account to the existing account and signs
+   * in. The proof that the account is the person's own is `code` (from `sendLinkCode`), or,
+   * without a code, the session this client is signed in with (`signed_out` when there is
+   * none; `not_this_account` when it belongs to another user). A wrong code (`invalid_code`)
+   * leaves the ticket usable.
+   */
+  async linkAccount(input: { ticket: string; region?: string | null; code?: string }): Promise<SignInResult> {
+    const host = input.region ? await this.hostOf(input.region) : this.baseUrl;
+    if (input.code !== undefined) return this.completeSignIn("/v1/client/oauth/link", { ticket: input.ticket, code: input.code }, host);
+    const token = await this.getToken();
+    if (!token) throw new FoxLoginError({ status: 401, code: "signed_out", message: "Sign in to the existing account first, or send the code from the email.", retryable: false });
+    const r = await request<Session | MfaRequired>(this.fetchImpl, `${host}/v1/client/oauth/link`, { method: "POST", headers: { "x-fox-publishable-key": this.key, authorization: `Bearer ${token}` }, body: { ticket: input.ticket } });
+    return this.finishSignIn(r, host);
   }
 
   /**
@@ -582,9 +716,11 @@ export class FoxLogin {
    * (`signed_in` / `mfa_required` / `mfa_setup_required`), or, for a new user, asks first:
    * `country_required` (the country) or `profile_required` (the application's required fields
    * in `fields`, plus the country when `country` is null). Then call `completeGoogleSignUp`.
+   * `link_required`: the address belongs to an existing account; finish with `linkAccount`.
+   * `link_other_browser`: a magic link opened in a browser that did not ask for it.
    * Throws `FoxLoginError` with the code from `fox_error` when the sign-in did not finish.
    */
-  async handleRedirect(url: string = globalThis.location?.href ?? ""): Promise<SignInResult | { status: "country_required"; ticket: string } | GoogleProfileRequired | null> {
+  async handleRedirect(url: string = globalThis.location?.href ?? ""): Promise<RedirectResult | null> {
     const u = new URL(url);
     const q = u.searchParams;
     if (!q.has("fox_code") && !q.has("fox_status") && !q.has("fox_error") && !q.has("fox_magic")) return null;
@@ -607,6 +743,7 @@ export class FoxLogin {
     if (q.get("fox_status") === "profile_required") {
       return { status: "profile_required", ticket: q.get("fox_ticket") ?? "", fields: (q.get("fox_fields") ?? "").split(",").filter(Boolean), country: q.get("fox_country") };
     }
+    if (q.get("fox_status") === "link_required") return { status: "link_required", ticket: q.get("fox_ticket") ?? "", region: q.get("fox_region") };
     // The code was issued by the user's region (`fox_region`), which may not be the entry one.
     const region = q.get("fox_region");
     return this.completeSignIn("/v1/client/oauth/token", { code: q.get("fox_code") }, region ? await this.hostOf(region) : this.baseUrl);
@@ -616,17 +753,24 @@ export class FoxLogin {
    * New Google user: creates the account and signs in. `country` is needed unless the redirect
    * carried one; `profile` holds the required fields from `profile_required` (and optional
    * ones). Field errors (`missing_field`, `invalid_field`, `field_taken`) can be fixed and sent
-   * again with the same ticket.
+   * again with the same ticket. `link_required` when the address belongs to an existing
+   * account after all.
    */
-  async completeGoogleSignUp(input: { ticket: string; country?: string; profile?: Record<string, unknown> }): Promise<SignInResult> {
+  async completeGoogleSignUp(input: { ticket: string; country?: string; profile?: Record<string, unknown> }): Promise<SignInResult | LinkRequired> {
     const phone = input.profile?.phone;
     if (typeof phone === "string" && phone.trim() && !normalizePhone(phone)) {
       throw new FoxLoginError({ status: 0, code: "invalid_field", message: "phone: an international number such as +905321234567.", details: { field: "phone" } });
     }
-    return this.completeSignIn("/v1/client/oauth/complete", input);
+    const r = await this.post<Session | MfaRequired | { status: "link_required"; ticket: string; region?: string | null }>("/v1/client/oauth/complete", input);
+    if ("status" in r && r.status === "link_required") return { status: "link_required", ticket: r.ticket, region: r.region ?? null };
+    return this.finishSignIn(r as Session | MfaRequired, this.baseUrl);
   }
 
-  /** The signed-in user, fresh from the server, with their profile. */
+  /**
+   * The signed-in user, fresh from the server, with their profile, `has_password` and
+   * `two_factor` (the account's factors, whether the application requires two-factor and
+   * whether this session passed it).
+   */
   async getProfile(): Promise<User> {
     const token = await this.getToken();
     if (!token) throw new FoxLoginError({ status: 401, code: "signed_out", message: "Sign in first.", retryable: false });
@@ -666,6 +810,45 @@ export class FoxLogin {
     const token = await this.getToken();
     if (!token) throw new FoxLoginError({ status: 401, code: "signed_out", message: "Sign in first.", retryable: false });
     return request<T>(this.fetchImpl, `${await this.sessionHost()}${path}`, { method, headers: { "x-fox-publishable-key": this.key, authorization: `Bearer ${token}` }, body });
+  }
+
+  /**
+   * The signed-in user changes their password. `currentPassword` is needed when the account
+   * has one (`current_password_required`; a wrong one is `invalid_credentials`). An account
+   * without a password sets its first one after fresh proof (`reauthentication_required`:
+   * call `stepUp`, then repeat). Every other session of the user ends (`sessionsRevoked`);
+   * this one stays. After too many wrong tries the server ends this session too
+   * (`invalid_token`) and the SDK signs out locally.
+   */
+  async changePassword(input: { currentPassword?: string; newPassword: string }): Promise<{ sessionsRevoked: number }> {
+    const body = { ...(input.currentPassword !== undefined ? { current_password: input.currentPassword } : {}), new_password: input.newPassword };
+    try {
+      const r = await this.authed<{ sessions_revoked?: number }>("POST", "/v1/client/password", body);
+      return { sessionsRevoked: r.sessions_revoked ?? 0 };
+    } catch (e) {
+      if (e instanceof FoxLoginError && e.status === 401 && e.code === "invalid_token") await this.clear();
+      throw e;
+    }
+  }
+
+  /** The signed-in user's open sessions, newest first; `current` marks this one. */
+  async listSessions(): Promise<OwnSession[]> {
+    return (await this.authed<{ data: OwnSession[] }>("GET", "/v1/client/sessions")).data;
+  }
+
+  /**
+   * Ends one of the signed-in user's sessions (`not_found` for an id that is not theirs or
+   * already ended). Ending the session this client uses signs out locally too.
+   */
+  async revokeSession(input: { id: string }): Promise<void> {
+    await this.authed<void>("DELETE", `/v1/client/sessions/${encodeURIComponent(input.id)}`);
+    if (this.session?.session_id === input.id) await this.clear();
+  }
+
+  /** Ends every other session of the signed-in user; this one stays. */
+  async revokeOtherSessions(): Promise<{ revoked: number }> {
+    const r = await this.authed<{ revoked?: number }>("POST", "/v1/client/sessions/revoke_others");
+    return { revoked: r.revoked ?? 0 };
   }
 
   /** A client call that follows one `409 wrong_region` to the host the server names. */
@@ -708,12 +891,13 @@ export class FoxLogin {
 
   /**
    * Confirms it is still the user before a sensitive action: send exactly one of `password`
-   * and `code` (a current authenticator code). The session gets a fresh access token whose
+   * and `code` (a current authenticator code, or, with `factor: "sms"`, the code
+   * `sendStepUpSmsCode` sent). `factor` is sent only when given. The session gets a fresh access token whose
    * `auth_time` is now (a code also sets `mfa` and `mfa_time`); `getToken()` returns it and
    * your backend checks those claims. The refresh token does not change.
    */
-  async stepUp(input: { password: string } | { code: string }): Promise<StepUpResult> {
-    const body = "password" in input ? { password: input.password } : { code: input.code };
+  async stepUp(input: { password: string } | { code: string; factor?: "totp" | "sms" }): Promise<StepUpResult> {
+    const body = "password" in input ? { password: input.password } : { code: input.code, ...(input.factor ? { factor: input.factor } : {}) };
     const r = await this.authed<{ session_id: string; access_token: string; expires_in: number; auth_time: number; amr: string[]; mfa: boolean }>("POST", "/v1/client/step_up", body);
     if (this.session) {
       this.session = { ...this.session, access_token: r.access_token, expires_at: Date.now() + r.expires_in * 1000, session_id: r.session_id ?? this.session.session_id };
@@ -848,6 +1032,15 @@ export class FoxLogin {
   /** Sends a code to the signed-in user's enrolled phone, before `removeSmsMfa`. */
   sendSmsMfaCode(): Promise<{ status: "code_sent" }> {
     return this.mfaCall("/v1/client/mfa/sms/send", {});
+  }
+
+  /**
+   * Sends a code to the signed-in user's second-factor phone for `stepUp({ code, factor:
+   * "sms" })`. (During a sign-in, before there is a session, it is `sendMfaSmsCode`.) The
+   * server limits it: `rate_limited`, `sms_limit_reached`, `mfa_locked` (see `refusalOf`).
+   */
+  sendStepUpSmsCode(): Promise<{ status: "code_sent" }> {
+    return this.sendSmsMfaCode();
   }
 
   /** Removes the phone as a second factor; needs a code from `sendSmsMfaCode`. */
