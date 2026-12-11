@@ -31,8 +31,13 @@ Pre-release: it follows server features that are not on the production service y
   state check), `hostedSignInUrl`, `createPkce`, `exchangeHostedCode`, `hostedSignOutUrl`.
 - `foxlogin/server`: `users.batch`, `users.listPasskeys`, `users.deletePasskey`.
 - Node.js 20.19 or newer (was 20).
+- **Labels are a string or a list of strings.** `User.labels` and `SessionClaims.labels` are
+  now `Labels` (`Record<string, string | string[]>`), like invitation labels already were, and
+  `users.create` accepts `Labels`. The server sends a list for a label group with
+  `selection: multiple`. **Breaking for TypeScript only:** code that reads a label as a
+  `string` has to narrow it first (`typeof v === "string"`); nothing changes at run time.
 
-Not changed: every existing call and result. `verifyToken` now also refuses a token without a
+Not changed: every existing call and result at run time. `verifyToken` now also refuses a token without a
 `kid` or without `sub` (Fox Login never issued such tokens).
 
 ## 0.9.0 — 2026-12-04

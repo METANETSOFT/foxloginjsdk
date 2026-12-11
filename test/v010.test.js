@@ -501,3 +501,33 @@ test("admin: users.batch, passkeys, invitations and providers", async () => {
   assert.equal(p.enabled, true);
   assert.deepEqual([f.calls.at(-1).init.method, f.calls.at(-1).body], ["PUT", { enabled: true, credentials: { services_id: "dev.anka.web", team_id: "8Q2W4E6R8T", key_id: "A1B2C3D4E5", private_key: "-----BEGIN PRIVATE KEY-----" } }]);
 });
+
+test("labels: a value is a string or a list of strings on users, invitations and token claims", async () => {
+  const labels = { store: "kadikoy", roles: ["owner", "staff"], none: [] };
+  const info = { status: "pending", application: { id: "app_1", name: "Anka" }, email: "deniz@example.com", country: "TR", name: null, profile: {}, inviter_name: null, labels, redirect_url: null, expires_at: "2026-12-17T00:00:00Z", password: { allowed: true, required: false }, user_fields: { fields: {}, custom: [] } };
+  const f = mockFetch({
+    "/v1/client/app": { status: 500, body: { error: { code: "internal", message: "x" } } },
+    "/v1/client/sign_in": { body: { user: { ...user, labels }, ...pair(1) } },
+    "/v1/client/invitations/lookup": { body: info },
+    "/v1/applications/app_1/users": (c) => ({ status: 201, body: { ...user, labels: c.body.labels } }),
+    "/v1/applications/app_1/invitations": (c) => ({ status: 201, body: { id: "inv_eu_1", region: "EU", email: c.body.email, country: "DE", name: null, labels: c.body.labels, profile: {}, redirect_url: null, inviter_name: null, status: "pending" } }),
+  });
+  const fox = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f });
+  const signedIn = await fox.signIn({ email: "a@b.com", password: "pw" });
+  assert.deepEqual(signedIn.user.labels, labels);
+  assert.deepEqual(fox.user.labels.roles, ["owner", "staff"]);
+  assert.equal(fox.user.labels.store, "kadikoy");
+  assert.deepEqual((await fox.lookupInvitation({ token: "fit_eu_1" })).labels, labels);
+
+  const { eu, jwks, sign } = await keySet();
+  const c = await verifyToken(await sign(eu, "eu-v1", claims({ labels })), { jwks });
+  assert.deepEqual(c.labels, labels);
+  assert.equal((await verifyToken(await sign(eu, "eu-v1", claims({ labels: { store: "kadikoy" } })), { jwks })).labels.store, "kadikoy");
+
+  const admin = new FoxLoginAdmin({ secretKey: "fk_live_x", fetch: f });
+  const made = await admin.users.create("app_1", { email: "a@b.com", country: "DE", labels });
+  assert.deepEqual(f.calls.at(-1).body.labels, labels);
+  assert.deepEqual(made.labels, labels);
+  const inv = await admin.invitations.create("app_1", { email: "a@b.com", country: "DE", labels });
+  assert.deepEqual([f.calls.at(-1).body.labels, inv.labels], [labels, labels]);
+});

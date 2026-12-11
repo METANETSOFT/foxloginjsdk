@@ -8,7 +8,8 @@ export interface User {
   name: string | null;
   country: string;
   status: "active" | "locked";
-  labels: Record<string, string>;
+  /** Each value is a string or a list of strings. */
+  labels: Labels;
   /** Values of the application's user fields (username, phone, custom fields…). */
   profile?: Record<string, unknown>;
   created_at: string;
@@ -33,7 +34,8 @@ export interface SessionClaims {
   rgn: Region;
   app: string;
   sid: string;
-  labels: Record<string, string>;
+  /** Each value is a string or a list of strings. */
+  labels: Labels;
   iat: number;
   exp: number;
   /**
@@ -102,7 +104,10 @@ export interface PasskeyChallenge {
   expiresIn: number;
 }
 
-/** Labels as the Management API stores them: one value or a list of values per group. */
+/**
+ * Labels of a user, an invitation or a session token: each value is a string or a list of
+ * strings (a label group with `selection: multiple` holds a list).
+ */
 export type Labels = Record<string, string | string[]>;
 
 /** What an invitation token stands for (`lookupInvitation`). */

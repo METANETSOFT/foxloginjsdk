@@ -240,7 +240,7 @@ await fox.updateProfile({ name: "Ece", profile: { username: "ece" } }); // only 
 import { verifyToken, FoxLoginAdmin } from "foxlogin/server";
 
 const claims = await verifyToken(bearerToken, { applicationId: "app_…" });
-// claims.sub = user id, claims.rgn = "TR", claims.labels = { store: "…" }
+// claims.sub = user id, claims.rgn = "TR", claims.labels = { store: "…", roles: ["…"] } (a string or a list of strings)
 
 // A secret key (sk_live_…) belongs to one application. Copy it from the application's API keys tab.
 const fox = new FoxLoginAdmin({ secretKey: process.env.FOXLOGIN_SECRET_KEY! });

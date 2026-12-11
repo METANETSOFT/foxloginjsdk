@@ -314,7 +314,7 @@ export class FoxLoginAdmin {
   readonly users = {
     create: (
       appId: string,
-      input: { email: string; country: string; name?: string; labels?: Record<string, string>; password?: string; emailVerified?: boolean },
+      input: { email: string; country: string; name?: string; labels?: Labels; password?: string; emailVerified?: boolean },
     ) =>
       this.call<User>("POST", `/applications/${encodeURIComponent(appId)}/users`, {
         email: input.email,
