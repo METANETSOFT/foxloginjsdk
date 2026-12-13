@@ -1,7 +1,6 @@
-import { createPkce } from "./pkce.js";
 import { Discovery, HostPolicy, builtinRegionHost, envBaseUrl, fillPath, inBrowser, operationOf, type DiscoveryDocument, type RequestOptions } from "./discovery.js";
 import { FoxLoginError, request } from "./errors.js";
-import type { InvitationInfo, LinkRequired, MagicLinkResult, MfaRequired, OwnSession, Passkey, PasskeyChallenge, RedirectResult, Session, SignInResult, SocialProvider, StepUpResult, TokenPair, User } from "./types.js";
+import type { MfaRequired, OwnSession, Session, SignInResult, TokenPair, User } from "./types.js";
 import { isValidEmail, normalizePhone } from "./validate.js";
 
 /** Where the session (refresh token and user) is kept between page loads. */
