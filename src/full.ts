@@ -76,13 +76,47 @@ export class FoxLogin extends FoxLoginFrontend {
   }
 
   /**
+   * Second step by email, part 1: sends a code to the user's verified address; then
+   * `verifyMfa` with `factor: "email"`. Offered (in `factors`) only after a first step that did
+   * not prove the mailbox (a password or an SMS code).
+   */
+  sendMfaEmailCode(input: { mfaToken: string }): Promise<{ status: "code_sent" }> {
+    return mfa.sendMfaEmailCode(this, input);
+  }
+
+  /**
+   * Starts turning on email codes as a second factor: sends a code to the account's verified
+   * address. For the signed-in user, or with `mfaToken` from `mfa_setup_required`. Not a
+   * factor until `enableEmailMfa`.
+   */
+  setupEmailMfa(input: { mfaToken?: string } = {}): Promise<{ status: "code_sent" }> {
+    return mfa.setupEmailMfa(this, input);
+  }
+
+  /** Confirms with the emailed code. With `mfaToken` the waiting sign-in finishes too and `user` is the signed-in user. */
+  enableEmailMfa(input: { code: string; mfaToken?: string }): Promise<{ factor: "email"; user: User | null }> {
+    return mfa.enableEmailMfa(this, input);
+  }
+
+  /** Sends a code to the signed-in user's address, before `removeEmailMfa` or for `stepUp({ code, factor: "email" })`. */
+  sendEmailMfaCode(): Promise<{ status: "code_sent" }> {
+    return mfa.sendEmailMfaCode(this);
+  }
+
+  /** Turns email codes off as a second factor; needs a code from `sendEmailMfaCode`. */
+  removeEmailMfa(input: { code: string }): Promise<void> {
+    return mfa.removeEmailMfa(this, input);
+  }
+
+  /**
    * Confirms it is still the user before a sensitive action: send exactly one of `password`
    * and `code` (a current authenticator code, or, with `factor: "sms"`, the code
-   * `sendStepUpSmsCode` sent). `factor` is sent only when given. The session gets a fresh access token whose
+   * `sendStepUpSmsCode` sent, or, with `factor: "email"`, the code `sendEmailMfaCode` sent).
+   * `factor` is sent only when given. The session gets a fresh access token whose
    * `auth_time` is now (a code also sets `mfa` and `mfa_time`); `getToken()` returns it and
    * your backend checks those claims. The refresh token does not change.
    */
-  stepUp(input: { password: string } | { code: string; factor?: "totp" | "sms" }): Promise<StepUpResult> {
+  stepUp(input: { password: string } | { code: string; factor?: "totp" | "sms" | "email" }): Promise<StepUpResult> {
     return mfa.stepUp(this, input);
   }
 

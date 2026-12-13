@@ -26,7 +26,7 @@ only the ones the application uses; a bundler leaves the others out (`sideEffect
 | `foxlogin/frontend/social` | `signInWithGoogle`, `signInWithProvider` (Microsoft, GitHub, Apple), `handleRedirect`, `completeGoogleSignUp`, `sendLinkCode`, `linkAccount` |
 | `foxlogin/frontend/magic-link` | `sendMagicLink`, `handleMagicLinkRedirect`, `signInWithMagicLink`, `signInWithMagicLinkCode` |
 | `foxlogin/frontend/passkeys` | `signInWithPasskey`, `registerPasskey`, `listPasskeys`, `renamePasskey`, `deletePasskey`, `verifyMfaWithPasskey` |
-| `foxlogin/frontend/mfa` | `setupTotp`, `enableTotp`, `disableTotp`, `setupSmsMfa`, `enableSmsMfa`, `sendMfaSmsCode`, `removeSmsMfa`, `stepUp`, `sendStepUpSmsCode` |
+| `foxlogin/frontend/mfa` | `setupTotp`, `enableTotp`, `disableTotp`, `setupSmsMfa`, `enableSmsMfa`, `sendMfaSmsCode`, `removeSmsMfa`, `setupEmailMfa`, `enableEmailMfa`, `sendMfaEmailCode`, `sendEmailMfaCode`, `removeEmailMfa`, `stepUp`, `sendStepUpSmsCode` |
 | `foxlogin/frontend/sms` | `sendSmsCode`, `signInWithSms` |
 | `foxlogin/frontend/hosted` | `signInWithHostedPage`, `handleHostedRedirect`, `hostedSignOutUrl`, … |
 | `foxlogin/frontend/invitations` | `lookupInvitation`, `acceptInvitation` |
@@ -318,6 +318,21 @@ await fox.enableSmsMfa({ code });
 // At sign-in, when r.factors includes "sms":
 await fox.sendMfaSmsCode({ mfaToken: r.mfaToken });
 await fox.verifyMfa({ mfaToken: r.mfaToken, code, factor: "sms" });
+```
+
+So can a code to the user's verified email address (application setting `mfa.email`, off by
+default). It is weaker than an authenticator app (the mailbox also resets the password) and is
+offered only after a password or SMS first step, never after an email code or sign-in link:
+
+```ts
+await fox.setupEmailMfa();                   // sends a code to the verified address
+await fox.enableEmailMfa({ code });
+// At sign-in, when r.factors includes "email":
+await fox.sendMfaEmailCode({ mfaToken: r.mfaToken });
+await fox.verifyMfa({ mfaToken: r.mfaToken, code, factor: "email" });
+// Step-up and removal: a code from sendEmailMfaCode()
+await fox.sendEmailMfaCode();
+await fox.stepUp({ code, factor: "email" });
 ```
 
 ### Sign-up fields

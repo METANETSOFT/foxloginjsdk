@@ -214,6 +214,46 @@ test("step-up: the factor is sent only when given, and an SMS code is asked for 
   await assert.rejects(out.sendStepUpSmsCode(), (e) => e.code === "signed_out");
 });
 
+test("email codes as a second factor: sign-in step, enrolment (also during mfa_setup_required), step-up, removal", async () => {
+  const f = mockFetch({
+    "/v1/client/sign_in": { body: { status: "mfa_required", mfa_token: "mfa_e", factors: ["totp", "email"] } },
+    "/v1/client/sign_in/mfa/email": (c) => ({ status: 202, body: c.body.mfa_token === "mfa_e" ? { status: "code_sent" } : {} }),
+    "/v1/client/sign_in/mfa": (c) => (c.body.factor === "email" && c.body.code === "111111" ? { body: { user, ...pair(1) } } : err(400, "invalid_mfa_code")),
+    "/v1/client/mfa/email/setup": { status: 202, body: { status: "code_sent" } },
+    "/v1/client/mfa/email/enable": (c) => ({ body: c.body.mfa_token ? { factor: "email", user, ...pair(2) } : { factor: "email" } }),
+    "/v1/client/mfa/email/send": { status: 202, body: { status: "code_sent" } },
+    "/v1/client/mfa/email/remove": { status: 204 },
+    "/v1/client/step_up": (c) => ({ body: { session_id: "ses_1", access_token: "at_up", expires_in: 600, auth_time: 1765400000, amr: ["pwd", c.body.factor, "mfa"], mfa: true } }),
+  });
+  const fox = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f, regionHosts: hosts });
+  const r = await fox.signIn({ email: "a@b.com", password: "pw" });
+  assert.deepEqual(r.factors, ["totp", "email"]);
+  assert.deepEqual(await fox.sendMfaEmailCode({ mfaToken: r.mfaToken }), { status: "code_sent" });
+  assert.deepEqual(f.last("/v1/client/sign_in/mfa/email").body, { mfa_token: "mfa_e" });
+  assert.equal(f.last("/v1/client/sign_in/mfa/email").host, "eu.auth.foxlogin.app");
+  assert.equal((await fox.verifyMfa({ mfaToken: r.mfaToken, code: "111111", factor: "email" })).id, "usr_eu_1");
+  assert.deepEqual(f.last("/v1/client/sign_in/mfa").body, { mfa_token: "mfa_e", code: "111111", factor: "email" });
+
+  assert.deepEqual(await fox.setupEmailMfa(), { status: "code_sent" });
+  assert.deepEqual(f.last("/v1/client/mfa/email/setup").body, {});
+  assert.equal(f.last("/v1/client/mfa/email/setup").init.headers.authorization, "Bearer at1");
+  assert.deepEqual(await fox.enableEmailMfa({ code: "222222" }), { factor: "email", user: null });
+  assert.deepEqual(await fox.sendEmailMfaCode(), { status: "code_sent" });
+  const up = await fox.stepUp({ code: "333333", factor: "email" });
+  assert.deepEqual(f.last("/v1/client/step_up").body, { code: "333333", factor: "email" });
+  assert.deepEqual(up.amr, ["pwd", "email", "mfa"]);
+  await fox.removeEmailMfa({ code: "444444" });
+  assert.deepEqual(f.last("/v1/client/mfa/email/remove").body, { code: "444444" });
+
+  // During mfa_setup_required the mfaToken stands in for the access token and enabling signs in.
+  const fox2 = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f, regionHosts: hosts });
+  await fox2.setupEmailMfa({ mfaToken: "mfa_setup" });
+  assert.deepEqual(f.last("/v1/client/mfa/email/setup").body, { mfa_token: "mfa_setup" });
+  assert.equal(f.last("/v1/client/mfa/email/setup").init.headers.authorization, undefined);
+  assert.equal((await fox2.enableEmailMfa({ code: "222222", mfaToken: "mfa_setup" })).user.id, "usr_eu_1");
+  assert.equal(await fox2.getToken(), "at2");
+});
+
 test("own account: change the password, list and end sessions, read the two-factor status", async () => {
   const twoFactor = { enabled: true, factors: ["totp", "passkey"], totp: true, sms: false, passkeys: 2, required: false, passed: true };
   const sessions = [

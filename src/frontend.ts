@@ -10,7 +10,7 @@
 //   foxlogin/frontend/social       Google, Microsoft, GitHub, Apple; account linking
 //   foxlogin/frontend/magic-link   sign-in links by email
 //   foxlogin/frontend/passkeys     passkeys (WebAuthn)
-//   foxlogin/frontend/mfa          authenticator app, SMS second factor, step-up
+//   foxlogin/frontend/mfa          authenticator app, SMS and email second factors, step-up
 //   foxlogin/frontend/sms          sign-in with an SMS code
 //   foxlogin/frontend/hosted       the hosted sign-in pages
 //   foxlogin/frontend/invitations  invitation links

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Email codes as a second factor** (application setting `mfa.email`): `setupEmailMfa`,
+  `enableEmailMfa` (also with `mfaToken` during `mfa_setup_required`), `sendMfaEmailCode` for
+  the sign-in step, `sendEmailMfaCode`, `removeEmailMfa`; `verifyMfa` and `stepUp` take
+  `factor: "email"`; `MfaFactor` and `TwoFactorStatus` know `email`.
 - **Framework bindings in the same package** (each framework an optional peer dependency;
   the core entry points and their size are unchanged): `foxlogin/react` (`FoxLoginProvider`,
   `useFoxLogin`, `useAuth`, `useUser`, `SignedIn`, `SignedOut`, `Protect`, `withAuth`;

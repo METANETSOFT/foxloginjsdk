@@ -574,9 +574,10 @@ export class FoxLoginFrontend {
 
   /**
    * Second step when a sign-in returned `mfa_required`: a TOTP or recovery code, or, with
-   * `factor: "sms"`, the code `sendMfaSmsCode` sent to the user's phone.
+   * `factor: "sms"`, the code `sendMfaSmsCode` sent to the user's phone, or, with
+   * `factor: "email"`, the code `sendMfaEmailCode` sent to the user's verified address.
    */
-  async verifyMfa(input: { mfaToken: string; code: string; factor?: "totp" | "sms" }): Promise<User> {
+  async verifyMfa(input: { mfaToken: string; code: string; factor?: "totp" | "sms" | "email" }): Promise<User> {
     const host = this.mfaHosts.get(input.mfaToken) ?? (await this.entryHost());
     const s = await this.post<Session>("client.sign_in.mfa", { mfa_token: input.mfaToken, code: input.code, ...(input.factor ? { factor: input.factor } : {}) }, host);
     this.mfaHosts.delete(input.mfaToken);

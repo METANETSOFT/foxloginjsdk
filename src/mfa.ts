@@ -1,4 +1,4 @@
-// Two-factor authentication: authenticator app (TOTP), SMS as a second factor, step-up.
+// Two-factor authentication: authenticator app (TOTP), SMS and email codes as second factors, step-up.
 import type { FoxLoginFrontend } from "./client.js";
 import { FoxLoginError } from "./errors.js";
 import { normalizePhone } from "./validate.js";
@@ -87,13 +87,60 @@ export async function removeSmsMfa(fox: FoxLoginFrontend, input: { code: string 
 }
 
 /**
+ * Second step by email, part 1: sends a code to the user's verified address; then `verifyMfa`
+ * with `factor: "email"`. Offered (in `factors`) only after a first step that did not prove the
+ * mailbox (a password or an SMS code), so not after an email code or a sign-in link.
+ */
+export function sendMfaEmailCode(fox: FoxLoginFrontend, input: { mfaToken: string }): Promise<{ status: "code_sent" }> {
+  return fox.post("client.sign_in.mfa.email", { mfa_token: input.mfaToken }, fox.mfaHosts.get(input.mfaToken));
+}
+
+/**
+ * Starts turning on email codes as a second factor: sends a code to the account's verified
+ * address (the application must allow it: `mfa_email_disabled`; the address must be verified:
+ * `email_not_verified`). For the signed-in user, or with `mfaToken` from `mfa_setup_required`.
+ * Not a factor until `enableEmailMfa`.
+ */
+export function setupEmailMfa(fox: FoxLoginFrontend, input: { mfaToken?: string } = {}): Promise<{ status: "code_sent" }> {
+  return fox.mfaCall("client.mfa.email.setup", {}, input.mfaToken);
+}
+
+/** Confirms with the emailed code. With `mfaToken` the waiting sign-in finishes too and `user` is the signed-in user. */
+export async function enableEmailMfa(fox: FoxLoginFrontend, input: { code: string; mfaToken?: string }): Promise<{ factor: "email"; user: User | null }> {
+  const r = await fox.mfaCall<{ factor: "email" } & Partial<Session>>("client.mfa.email.enable", { code: input.code }, input.mfaToken);
+  let user: User | null = null;
+  if (input.mfaToken && r.user && r.access_token) {
+    const host = fox.mfaHosts.get(input.mfaToken) ?? (await fox.entryHost());
+    fox.mfaHosts.delete(input.mfaToken);
+    await fox.save(r.user, r as Session, host);
+    user = r.user;
+  }
+  return { factor: "email", user };
+}
+
+/**
+ * Sends a code to the signed-in user's address, before `removeEmailMfa` or for `stepUp({ code,
+ * factor: "email" })`. (During a sign-in it is `sendMfaEmailCode`.) Limited per minute and per
+ * day: `rate_limited` (see `refusalOf`).
+ */
+export function sendEmailMfaCode(fox: FoxLoginFrontend): Promise<{ status: "code_sent" }> {
+  return fox.mfaCall("client.mfa.email.send", {});
+}
+
+/** Turns email codes off as a second factor; needs a code from `sendEmailMfaCode`. */
+export async function removeEmailMfa(fox: FoxLoginFrontend, input: { code: string }): Promise<void> {
+  await fox.mfaCall<void>("client.mfa.email.remove", { code: input.code });
+}
+
+/**
  * Confirms it is still the user before a sensitive action: send exactly one of `password`
  * and `code` (a current authenticator code, or, with `factor: "sms"`, the code
- * `sendStepUpSmsCode` sent). `factor` is sent only when given. The session gets a fresh access token whose
+ * `sendStepUpSmsCode` sent, or, with `factor: "email"`, the code `sendEmailMfaCode` sent;
+ * refused with `mfa_email_not_independent` in a session whose first step was the mailbox). `factor` is sent only when given. The session gets a fresh access token whose
  * `auth_time` is now (a code also sets `mfa` and `mfa_time`); `getToken()` returns it and
  * your backend checks those claims. The refresh token does not change.
  */
-export async function stepUp(fox: FoxLoginFrontend, input: { password: string } | { code: string; factor?: "totp" | "sms" }): Promise<StepUpResult> {
+export async function stepUp(fox: FoxLoginFrontend, input: { password: string } | { code: string; factor?: "totp" | "sms" | "email" }): Promise<StepUpResult> {
   const body = "password" in input ? { password: input.password } : { code: input.code, ...(input.factor ? { factor: input.factor } : {}) };
   const r = await fox.authed<{ session_id: string; access_token: string; expires_in: number; auth_time: number; amr: string[]; mfa: boolean }>("client.step_up", body);
   if (fox.session) {

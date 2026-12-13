@@ -24,10 +24,12 @@ export interface User {
 export interface TwoFactorStatus {
   /** The account has at least one second factor. */
   enabled: boolean;
-  /** The factors the account has, of `totp`, `sms`, `passkey`. */
+  /** The factors the account has, of `totp`, `sms`, `email`, `passkey`. */
   factors: MfaFactor[];
   totp: boolean;
   sms: boolean;
+  /** Email codes to the verified address are a second step (older servers leave it out). */
+  email?: boolean;
   /** How many passkeys the account has. */
   passkeys: number;
   /** The application requires two-factor authentication. */
@@ -100,7 +102,7 @@ export interface MfaRequired {
 }
 
 /** A second sign-in step. */
-export type MfaFactor = "totp" | "sms" | "passkey" | (string & {});
+export type MfaFactor = "totp" | "sms" | "email" | "passkey" | (string & {});
 
 /** Result of a sign-in step: the signed-in user, or a second factor to ask for. */
 /**
@@ -110,7 +112,9 @@ export type MfaFactor = "totp" | "sms" | "passkey" | (string & {});
  *   QR from `setupTotp({ mfaToken })`, then `enableTotp({ code, mfaToken })` signs in.
  *
  * `factors` (when the server sends it) lists the second steps: `totp` (`verifyMfa`), `sms`
- * (`sendMfaSmsCode`, then `verifyMfa` with `factor: "sms"`), `passkey` (`verifyMfaWithPasskey`).
+ * (`sendMfaSmsCode`, then `verifyMfa` with `factor: "sms"`), `email` (`sendMfaEmailCode`, then
+ * `verifyMfa` with `factor: "email"`; only after a password or SMS first step), `passkey`
+ * (`verifyMfaWithPasskey`).
  */
 export type SignInResult =
   | { status: "signed_in"; user: User }
