@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.11.0-beta.2 — 2026-12-13
+
+The rest of SDK contract 0.11: username sign-in, server-side token check, agent accounts.
+
+- **Sign in with a username.** `signIn({ identifier, password })` sends `{identifier, password}`;
+  `identifier` is the email address or, where the application's `sign_in.username` is on, the
+  username. `signIn({ email, password })` works as before. Before signing in the SDK locates an
+  address as an email and, with `sign_in.username` on, anything without `@` as a username.
+  `AppConfig.sign_in.username` is typed.
+- **`fox.locate({ username })`** (or `{ email }`, `{ phone }`): the user's region and its host.
+- **`admin.tokens.verify(appId, token)`** → `POST /v1/applications/{app_id}/tokens/verify`:
+  `{ valid, alg, claims }`. Server only (refused with `403 secret_key_in_browser` from a
+  browser); a fallback for platforms that cannot verify an algorithm locally. Local
+  `verifyToken`, which already verifies EdDSA and ML-DSA-44, stays the default.
+- **`admin.applications.create({ …, tokenAlg })`** (`token_alg`: `EdDSA` or `ML-DSA-44`) and
+  **`admin.applications.update(appId, { sign_in: { username: true } })`** (`PATCH`).
+- **`admin.organization.claimLink()`** → `POST /v1/claim-link`: `{ claim_url }` for an
+  organization an AI agent opened over the MCP server (`https://api.foxlogin.app/mcp`).
+- New error codes pass through as `FoxLoginError.code`: `required_after_users`,
+  `username_field_off`, `secret_key_in_browser`, `already_claimed`, `not_agent_account`,
+  `claim_not_found`, `agent_sign_ups_closed`.
+
 ## 0.11.0-beta.1 — 2026-12-11
 
 SDK contract 0.11: hosts and paths come from the deployment's discovery document.

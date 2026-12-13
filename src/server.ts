@@ -292,11 +292,24 @@ export interface Application {
   /** Signature algorithm of the application's session tokens. */
   token_alg?: TokenAlg;
   token?: { email_claims?: boolean };
+  sign_in?: { password?: boolean; email_code?: boolean; magic_link?: boolean; username?: boolean };
   password_reset?: { method: "code" | "link"; redirect_url?: string | null };
   sign_up?: { mode: "public" | "invitation_only" };
   passkeys?: { enabled: boolean; rp_id?: string; origins?: string[] };
   hosted?: { display_name: string | null; logo_url: string | null; brand_color: string | null; theme: "light" | "dark" | "auto" };
   redirect_urls?: string[];
+}
+
+/** Input of `applications.update`, under the API's names. Send only what changes. */
+export interface ApplicationUpdate {
+  name?: string;
+  sector?: string | null;
+  redirect_urls?: string[];
+  country_restriction?: { mode: "all" | "only_listed"; countries: string[] };
+  /** Merged: send only the keys you change. `username` since contract 0.11. */
+  sign_in?: { password?: boolean; email_code?: boolean; magic_link?: boolean; username?: boolean };
+  token_alg?: TokenAlg;
+  [key: string]: unknown;
 }
 
 /** Input of `invitations.create`. */
@@ -403,6 +416,10 @@ export class FoxLoginAdmin {
       sector?: string;
       userCountries?: string[];
       countryRestriction?: { mode: "all" | "only_listed"; countries: string[] };
+      /** Signature algorithm of the session tokens: `EdDSA` (default) or `ML-DSA-44`. */
+      tokenAlg?: TokenAlg;
+      /** Same as `tokenAlg`, under its API name. */
+      token_alg?: TokenAlg;
     }) =>
       this.call<Application>("applications.create", {}, {
         name: input.name,
@@ -410,9 +427,40 @@ export class FoxLoginAdmin {
         sector: input.sector,
         user_countries: input.userCountries ?? [],
         country_restriction: input.countryRestriction,
+        token_alg: input.tokenAlg ?? input.token_alg,
       }),
     list: () => this.call<{ data: Application[] }>("applications.list", {}),
     get: (appId: string) => this.call<Application>("applications.get", { app_id: appId }),
+    /**
+     * Changes settings of an application; send only what changes. The body is sent under the
+     * API's names: `sign_in`, `mfa`, `passkeys`, `hosted` are merged key by key, the others
+     * replace the stored value. `{ sign_in: { username: true } }` lets users sign in with their
+     * username (needs the `username` user field on, else `400 username_field_off`).
+     */
+    update: (appId: string, input: ApplicationUpdate) =>
+      this.call<Application>("applications.update", { app_id: appId }, input),
+  };
+
+  /**
+   * Session tokens checked by Fox Login. **Server only**: never call it from a browser or an
+   * app (a request with `Origin` or `Sec-Fetch-Site` is refused with
+   * `403 secret_key_in_browser`, and the key must not be there anyway). Local `verifyToken`
+   * stays the default and is faster; this is a fallback for a platform that cannot verify an
+   * algorithm locally. Needs the `users:read` scope. Like local verification it does not check
+   * whether the session was revoked. An invalid token is `401 invalid_token`.
+   */
+  readonly tokens = {
+    verify: (appId: string, token: string) =>
+      this.call<{ valid: true; alg: TokenAlg; claims: SessionClaims }>("applications.tokens.verify", { app_id: appId }, { token }),
+  };
+
+  /** The organization of an organization API key (`fk_live_…`). */
+  readonly organization = {
+    /**
+     * For an organization an AI agent opened over the MCP server: the link a person opens to
+     * claim it, `{claim_url}`. `409 already_claimed`, `404 not_agent_account`.
+     */
+    claimLink: () => this.call<{ claim_url: string }>("organization.claim_link", {}),
   };
 
   readonly users = {

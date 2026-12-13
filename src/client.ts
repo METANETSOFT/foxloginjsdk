@@ -191,7 +191,11 @@ export interface AppConfig {
   id: string;
   name: string;
   region: string;
-  sign_in: { password: boolean; email_code: boolean; magic_link?: boolean };
+  /**
+   * `username` (since contract 0.11): the password sign-in also takes the username as
+   * `identifier`; show "Email or username" on the form.
+   */
+  sign_in: { password: boolean; email_code: boolean; magic_link?: boolean; username?: boolean };
   /** `invitation_only`: hide the sign-up form; people join with `acceptInvitation`. */
   sign_up?: { mode: "public" | "invitation_only" };
   /** `link`: `startPasswordReset` emails a link to your reset page instead of a code. */
@@ -385,6 +389,43 @@ export class FoxLogin {
     const host = this.hostOverrides[r.region.toUpperCase()] ?? r.host.replace(/\/$/, "");
     this.emailHosts.set(k, host);
     return host;
+  }
+
+  /**
+   * The region of a user, by email address, phone number or username, and its host. Fox Login
+   * answers without telling whether the user exists (an unknown one gets the region asked).
+   * The SDK calls it itself before a sign-in; call it to send your own calls to that host.
+   */
+  async locate(input: { email: string } | { phone: string } | { username: string }): Promise<{ region: string; host: string }> {
+    const r = await this.post<{ region: string; host: string }>("client.locate", input);
+    return { region: r.region, host: this.hostOverrides[r.region.toUpperCase()] ?? r.host.replace(/\/$/, "") };
+  }
+
+  /** The region host of the user with this username (username sign-in). */
+  private async hostForUsername(username: string): Promise<string> {
+    const k = `username:${username.trim().toLowerCase()}`;
+    const known = this.emailHosts.get(k);
+    if (known) return known;
+    let host: string;
+    try {
+      host = (await this.locate({ username: username.trim() })).host;
+    } catch (e) {
+      if (e instanceof FoxLoginError && (e.code === "rate_limited" || e.code === "invalid_publishable_key")) throw e;
+      return this.entryHost(); // servers before contract 0.11 do not locate usernames
+    }
+    this.emailHosts.set(k, host);
+    return host;
+  }
+
+  /**
+   * Host for a sign-in `identifier`: an address (with `@`) is located as an email; anything
+   * else is located as a username when the application's `sign_in.username` is on, else the
+   * entry host answers.
+   */
+  private async hostForIdentifier(identifier: string): Promise<string> {
+    if (identifier.includes("@")) return this.hostForEmail(identifier);
+    const cfg = await this.getAppConfig().catch(() => null);
+    return cfg?.sign_in?.username ? this.hostForUsername(identifier) : this.entryHost();
   }
 
   private async hostForEmail(email: string): Promise<string> {
@@ -586,8 +627,18 @@ export class FoxLogin {
     return this.completeSignIn("client.sign_up.verify", input, await this.hostForEmail(input.email));
   }
 
-  async signIn(input: { email: string; password: string }): Promise<SignInResult> {
-    return this.completeSignIn("client.sign_in", input, await this.hostForEmail(input.email));
+  /**
+   * Password sign-in. `identifier` is the email address, or the username where the
+   * application's `sign_in.username` is on (see `getAppConfig`); `{email, password}` works as
+   * before. A wrong or unknown username answers like a wrong password (`401 invalid_credentials`).
+   */
+  async signIn(input: { email: string; password: string } | { identifier: string; password: string }): Promise<SignInResult> {
+    if ("identifier" in input && typeof input.identifier === "string") {
+      const identifier = input.identifier.trim();
+      return this.completeSignIn("client.sign_in", { identifier, password: input.password }, await this.hostForIdentifier(identifier));
+    }
+    const { email, password } = input as { email: string; password: string };
+    return this.completeSignIn("client.sign_in", { email, password }, await this.hostForEmail(email));
   }
 
   /**

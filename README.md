@@ -45,6 +45,22 @@ every call after sign-in (refresh, sign-out, profile, password, sessions, 2FA, s
 passkeys, SMS) to the region the account lives in. Your code is the same for every user. For
 your own calls to the end-user API, `await fox.accountHost()` is that region's host.
 
+### Sign in with a username
+
+When the application lets users sign in with their username (`sign_in.username`, see
+`getAppConfig()`), pass what the user typed as `identifier`: an email address or a username.
+
+```ts
+const cfg = await fox.getAppConfig();
+const label = cfg.sign_in.username ? "Email or username" : "Email";
+const r = await fox.signIn({ identifier: typed, password }); // signIn({ email, password }) works as before
+```
+
+The SDK finds the region of an address (it has an `@`) or, with `sign_in.username` on, of the
+username, and signs in there. A wrong or unknown username answers like a wrong password
+(`401 invalid_credentials`). `await fox.locate({ username })` (or `{ email }`, `{ phone }`)
+returns `{ region, host }` for your own calls.
+
 ### Check input before sending
 
 ```ts
@@ -340,6 +356,30 @@ await fox.invitations.bulk("app_…", { emails: ["a@example.com", "b@example.com
 await fox.invitations.revoke("app_…", "inv_tr_…");
 await fox.providers.update("app_…", "github", { enabled: true, credentials: { clientId: "…", clientSecret: process.env.GITHUB_CLIENT_SECRET! } });
 await fox.users.deletePasskey("app_…", "usr_…", "psk_…");
+await fox.applications.update("app_…", { sign_in: { username: true } }); // needs the username user field on
+await org.applications.create({ name: "Kuantum", region: "EU", tokenAlg: "ML-DSA-44" }); // EdDSA by default
+```
+
+`verifyToken` is the way to check tokens: it runs locally and is fast. For a platform that
+cannot check an algorithm itself, Fox Login can check a token for you (scope `users:read`):
+
+```ts
+const { valid, alg, claims } = await fox.tokens.verify("app_…", bearerToken); // 401 invalid_token otherwise
+```
+
+**Server only.** Never call `tokens.verify` (or anything else of `FoxLoginAdmin`) from a browser
+or an app: a request carrying `Origin` or `Sec-Fetch-Site` is refused with
+`403 secret_key_in_browser`, and a key that was ever in front-end code must be rolled. Like
+`verifyToken`, it does not tell whether the session was revoked.
+
+### AI agents
+
+An AI agent can open a Fox Login account by itself: point it at the MCP server
+`https://api.foxlogin.app/mcp` (tool `create_account`, no key needed). With the organization
+key it gets, the link a person opens to claim that organization:
+
+```ts
+const { claim_url } = await org.organization.claimLink(); // 409 already_claimed, 404 not_agent_account
 ```
 
 ## Hosts and paths: the discovery document
