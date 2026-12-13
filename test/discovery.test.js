@@ -303,21 +303,21 @@ test("verifyToken: the key sets and issuer come from the document; a new region'
   const now = Math.floor(Date.now() / 1000);
   const token = await new SignJWT({ sub: "usr_us_1", rgn: "US", app: "app_1" }).setProtectedHeader({ alg: "EdDSA", kid: "us-v1", typ: "JWT" }).setIssuer("https://id.foxlogin.app").setIssuedAt(now).setExpirationTime(now + 600).sign(privateKey);
   // Today's document has no US region: the key is unknown.
-  await assert.rejects(verifyToken(token, { fetch: f }), (e) => e.code === "invalid_token");
+  await assert.rejects(verifyToken(token, { fetch: f, multiApp: true }), (e) => e.code === "invalid_token");
   // The region is added: the unknown kid refreshes the document, then its key sets.
   state.doc = d;
   state.etag = "v2";
   later(31_000);
-  const claims = await verifyToken(token, { fetch: f });
+  const claims = await verifyToken(token, { fetch: f, multiApp: true });
   assert.equal(claims.sub, "usr_us_1");
   assert.ok(f.calls.some((c) => c.host === "us-east.auth.foxlogin.app"));
   // The issuer is the document's: the default one is now refused, an explicit option wins.
   const other = await new SignJWT({ sub: "u" }).setProtectedHeader({ alg: "EdDSA", kid: "us-v1" }).setIssuer("https://api.foxlogin.app").setIssuedAt(now).setExpirationTime(now + 600).sign(privateKey);
-  await assert.rejects(verifyToken(other, { fetch: f }), (e) => e.code === "invalid_token");
-  assert.equal((await verifyToken(other, { fetch: f, issuer: "https://api.foxlogin.app" })).sub, "u");
+  await assert.rejects(verifyToken(other, { fetch: f, multiApp: true }), (e) => e.code === "invalid_token");
+  assert.equal((await verifyToken(other, { fetch: f, issuer: "https://api.foxlogin.app", multiApp: true })).sub, "u");
   // An unknown kid within 30 s of the last read does not read the document again.
   const reads = f.docs().length;
   const stray = await new SignJWT({ sub: "u" }).setProtectedHeader({ alg: "EdDSA", kid: "nobody" }).setIssuer("https://id.foxlogin.app").setIssuedAt(now).setExpirationTime(now + 600).sign(privateKey);
-  await assert.rejects(verifyToken(stray, { fetch: f }), (e) => e.code === "invalid_token");
+  await assert.rejects(verifyToken(stray, { fetch: f, multiApp: true }), (e) => e.code === "invalid_token");
   assert.equal(f.docs().length, reads);
 });

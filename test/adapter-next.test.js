@@ -15,7 +15,7 @@ registerHooks({
 const { auth, requireAuth, getSession, getRequestToken, withSession, foxLoginProxy, sessionRoute, sessionCookie } = await import("../dist/next.js");
 
 const { jwks, sign } = await tokens();
-const opts = { jwks };
+const opts = { jwks, multiApp: true };
 const req = (path, { method = "GET", headers = {} } = {}) => new Request(`https://app.example${path}`, { method, headers: { host: "app.example", ...headers } });
 
 test("next: getSession reads the Bearer header, then the cookie", async () => {

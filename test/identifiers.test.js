@@ -287,11 +287,11 @@ test("identifier change refusals: strong_factor_required, identifiers_frozen, id
 
 test("verifyToken refuses a requirements token (req claim) with 403 requirements_pending; full tokens pass", async () => {
   const { jwks, sign } = await tokens();
-  const claims = await verifyToken(await sign({ phone_number: "+905321234567", phone_number_verified: true, preferred_username: "ece" }), { jwks });
+  const claims = await verifyToken(await sign({ phone_number: "+905****4567", phone_number_verified: true, preferred_username: "ece" }), { jwks, multiApp: true });
   assert.equal(claims.preferred_username, "ece");
   assert.equal(claims.email, undefined);
-  assert.equal((await verifyToken(await sign({ req: [] }), { jwks })).sub, "usr_eu_1");
-  await assert.rejects(verifyToken(await sign({ req: ["data_required"] }), { jwks }), (e) => e.status === 403 && e.code === ErrorCodes.requirementsPending && e.details.requirements[0] === "data_required");
+  assert.equal((await verifyToken(await sign({ req: [] }), { jwks, multiApp: true })).sub, "usr_eu_1");
+  await assert.rejects(verifyToken(await sign({ req: ["data_required"] }), { jwks, multiApp: true }), (e) => e.status === 403 && e.code === ErrorCodes.requirementsPending && e.details.requirements[0] === "data_required");
 });
 
 test("express: a requirements token is never signed in (403 requirements_pending)", async () => {

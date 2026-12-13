@@ -54,8 +54,23 @@ export interface VerifyOptions {
   discoveryUrl?: string;
   /** Extra hosts the discovery document may name (see the README, "Hosts and paths"). */
   allowedHosts?: string[];
-  /** Reject tokens of other applications. */
+  /**
+   * Reject tokens of other applications, by comparing `aud` (falling back to `app` for
+   * tokens signed before `aud` existed). Required by default (fox-operations#3960): every
+   * application in a region signs with the same key, so a token's signature alone does not
+   * say which application issued it — omitting this would accept any application's token,
+   * including one a free account minted on its own application with a spoofed
+   * `labels`/`email`/`email_verified`. Set `multiApp: true` instead, for a backend that
+   * deliberately serves more than one of your own applications and checks `claims.app`/
+   * `claims.aud` itself right after verifying.
+   */
   applicationId?: string;
+  /**
+   * Explicit opt-out of the `applicationId` requirement, for a backend that serves more than
+   * one of your own applications and checks `claims.app`/`claims.aud` itself. Verification
+   * still runs and returns claims; it is the caller's responsibility to compare the audience.
+   */
+  multiApp?: boolean;
   /** Inject a key set as JSON (tests, offline). Works for EdDSA and ML-DSA-44 keys. */
   jwks?: { keys: FoxJwk[] };
   /** Inject a jose key resolver (tests, offline). EdDSA tokens only; prefer `jwks`. */
@@ -247,7 +262,14 @@ export async function verifyToken(token: string, opts: VerifyOptions = {}): Prom
       const req = Array.isArray(claims.req) ? claims.req.filter((x): x is string => typeof x === "string") : [];
       throw new FoxLoginError({ status: 403, code: "requirements_pending", message: "This sign-in still has requirements to meet; the token only works for meeting them.", details: { requirements: req } });
     }
-    if (opts.applicationId && claims.app !== opts.applicationId) {
+    // fox-operations#3960: every application in a region signs with the same key, so a good
+    // signature alone does not say which application issued the token. Checking the audience
+    // is required by default — a caller must explicitly opt into skipping it (`multiApp`) for
+    // a backend that deliberately serves more than one of its own applications.
+    if (!opts.applicationId && !opts.multiApp) {
+      throw new FoxLoginError({ status: 401, code: "missing_application_id", message: "Pass applicationId (or multiApp: true if this backend deliberately serves more than one of your applications)." });
+    }
+    if (opts.applicationId && (claims.aud ?? claims.app) !== opts.applicationId) {
       throw new FoxLoginError({ status: 401, code: "wrong_application", message: "The token belongs to another application." });
     }
     return claims;

@@ -62,19 +62,29 @@ async function keySet() {
 test("verifyToken picks the key by kid in a multi-key set and returns the auth facts", async () => {
   const { eu, tr, jwks, sign } = await keySet();
   const facts = { amr: ["pwd", "totp", "mfa"], auth_time: now() - 5, mfa: true, mfa_time: now() - 5, email: "a@b.com", email_verified: true };
-  const c = await verifyToken(await sign(tr, "tr-v1", claims({ rgn: "TR", ...facts })), { jwks });
+  const c = await verifyToken(await sign(tr, "tr-v1", claims({ rgn: "TR", ...facts })), { jwks, multiApp: true });
   assert.deepEqual(c.amr, ["pwd", "totp", "mfa"]);
   assert.equal(c.mfa, true);
   assert.equal(c.email, "a@b.com");
   // Tokens without the newer claims still verify.
-  assert.equal((await verifyToken(await sign(eu, "eu-v1"), { jwks })).amr, undefined);
+  assert.equal((await verifyToken(await sign(eu, "eu-v1"), { jwks, multiApp: true })).amr, undefined);
   const bad = (e) => e instanceof FoxLoginError && e.code === "invalid_token" && e.status === 401;
   // Signed by the EU key but naming the TR key, an unknown key, or no key.
-  await assert.rejects(verifyToken(await sign(eu, "tr-v1"), { jwks }), bad);
-  await assert.rejects(verifyToken(await sign(eu, "eu-v9"), { jwks }), bad);
-  await assert.rejects(verifyToken(await new SignJWT(claims()).setProtectedHeader({ alg: "EdDSA" }).sign(eu.privateKey), { jwks }), bad);
-  await assert.rejects(verifyToken(await sign(eu, "eu-v1", claims({ exp: now() - 120 })), { jwks }), bad);
+  await assert.rejects(verifyToken(await sign(eu, "tr-v1"), { jwks, multiApp: true }), bad);
+  await assert.rejects(verifyToken(await sign(eu, "eu-v9"), { jwks, multiApp: true }), bad);
+  await assert.rejects(verifyToken(await new SignJWT(claims()).setProtectedHeader({ alg: "EdDSA" }).sign(eu.privateKey), { jwks, multiApp: true }), bad);
+  await assert.rejects(verifyToken(await sign(eu, "eu-v1", claims({ exp: now() - 120 })), { jwks, multiApp: true }), bad);
   await assert.rejects(verifyToken(await sign(eu, "eu-v1"), { jwks, applicationId: "app_other" }), (e) => e.code === "wrong_application");
+});
+
+// fox-operations#3960: verifyToken refuses outright without applicationId or an explicit
+// multiApp opt-in — it never silently falls back to accepting any application.
+test("verifyToken requires applicationId (or multiApp) by default", async () => {
+  const { eu, jwks, sign } = await keySet();
+  const token = await sign(eu, "eu-v1");
+  await assert.rejects(verifyToken(token, { jwks }), (e) => e.code === "missing_application_id");
+  assert.equal((await verifyToken(token, { jwks, applicationId: "app_1" })).sub, "usr_eu_1");
+  assert.equal((await verifyToken(token, { jwks, multiApp: true })).sub, "usr_eu_1");
 });
 
 test("verifyToken accepts ML-DSA-44 tokens (RFC 9964) and refuses forged ones", async () => {
@@ -83,12 +93,12 @@ test("verifyToken accepts ML-DSA-44 tokens (RFC 9964) and refuses forged ones", 
   assert.equal(b64u(ml_dsa44.keygen(hex(fixture.priv)).publicKey), fixture.jwk.pub);
   assert.equal(ml_dsa44.verify(hex(fixture.raw_signature), hex(fixture.raw_to_be_signed), hex(fixture.raw_public_key)), true);
   // Through verifyToken the RFC's JWS passes the signature check (its payload is a sentence, not claims) …
-  await assert.rejects(verifyToken(fixture.jws, { jwks }), (e) => e.code === "invalid_token" && /payload is not JSON/.test(e.message));
+  await assert.rejects(verifyToken(fixture.jws, { jwks, multiApp: true }), (e) => e.code === "invalid_token" && /payload is not JSON/.test(e.message));
   // … and one changed character in the payload or the signature does not.
   const [h, p, s] = fixture.jws.split(".");
   const flip = (x) => (x[10] === "A" ? `${x.slice(0, 10)}B${x.slice(11)}` : `${x.slice(0, 10)}A${x.slice(11)}`);
-  await assert.rejects(verifyToken(`${h}.${flip(p)}.${s}`, { jwks }), (e) => /does not verify/.test(e.message));
-  await assert.rejects(verifyToken(`${h}.${p}.${flip(s)}`, { jwks }), (e) => /does not verify/.test(e.message));
+  await assert.rejects(verifyToken(`${h}.${flip(p)}.${s}`, { jwks, multiApp: true }), (e) => /does not verify/.test(e.message));
+  await assert.rejects(verifyToken(`${h}.${p}.${flip(s)}`, { jwks, multiApp: true }), (e) => /does not verify/.test(e.message));
 
   const token = mldsaToken(claims({ amr: ["passkey"], auth_time: now() }));
   assert.ok(token.length > 3000, "an ML-DSA-44 token is about 3.6 KB");
@@ -96,19 +106,19 @@ test("verifyToken accepts ML-DSA-44 tokens (RFC 9964) and refuses forged ones", 
   assert.equal(c.sub, "usr_eu_1");
   assert.deepEqual(c.amr, ["passkey"]);
   const bad = (e) => e instanceof FoxLoginError && e.code === "invalid_token";
-  await assert.rejects(verifyToken(mldsaToken(claims({ exp: now() - 120 })), { jwks }), bad);
-  await assert.rejects(verifyToken(mldsaToken(claims({ iss: "https://evil.example" })), { jwks }), bad);
+  await assert.rejects(verifyToken(mldsaToken(claims({ exp: now() - 120 })), { jwks, multiApp: true }), bad);
+  await assert.rejects(verifyToken(mldsaToken(claims({ iss: "https://evil.example" })), { jwks, multiApp: true }), bad);
   await assert.rejects(verifyToken(mldsaToken(claims()), { jwks, applicationId: "app_other" }), (e) => e.code === "wrong_application");
   // A token cannot choose the algorithm it is checked with.
-  await assert.rejects(verifyToken(mldsaToken(claims(), { alg: "ML-DSA-44", kid: "eu-v1" }), { jwks }), bad);
-  await assert.rejects(verifyToken(mldsaToken(claims(), { alg: "EdDSA", kid: fixture.jwk.kid }), { jwks }), bad);
-  await assert.rejects(verifyToken(await new SignJWT(claims()).setProtectedHeader({ alg: "EdDSA", kid: fixture.jwk.kid }).sign(eu.privateKey), { jwks }), bad);
-  await assert.rejects(verifyToken(mldsaToken(claims(), { alg: "ML-DSA-65", kid: fixture.jwk.kid }), { jwks }), bad);
+  await assert.rejects(verifyToken(mldsaToken(claims(), { alg: "ML-DSA-44", kid: "eu-v1" }), { jwks, multiApp: true }), bad);
+  await assert.rejects(verifyToken(mldsaToken(claims(), { alg: "EdDSA", kid: fixture.jwk.kid }), { jwks, multiApp: true }), bad);
+  await assert.rejects(verifyToken(await new SignJWT(claims()).setProtectedHeader({ alg: "EdDSA", kid: fixture.jwk.kid }).sign(eu.privateKey), { jwks, multiApp: true }), bad);
+  await assert.rejects(verifyToken(mldsaToken(claims(), { alg: "ML-DSA-65", kid: fixture.jwk.kid }), { jwks, multiApp: true }), bad);
   // A key set entry that lies about its algorithm is not used.
   const lying = { keys: [{ ...jwks.keys[2], alg: "EdDSA" }] };
-  await assert.rejects(verifyToken(token, { jwks: lying }), bad);
+  await assert.rejects(verifyToken(token, { jwks: lying, multiApp: true }), bad);
   const short = { keys: [{ ...jwks.keys[2], pub: fixture.jwk.pub.slice(0, 100) }] };
-  await assert.rejects(verifyToken(token, { jwks: short }), bad);
+  await assert.rejects(verifyToken(token, { jwks: short, multiApp: true }), bad);
 });
 
 test("verifyToken refuses none, HS256 and RS256 whatever the key set says", async () => {
@@ -116,10 +126,10 @@ test("verifyToken refuses none, HS256 and RS256 whatever the key set says", asyn
   const bad = (e) => e instanceof FoxLoginError && e.code === "invalid_token";
   for (const alg of ["none", "HS256", "RS256", "ES256"]) {
     const t = `${b64u(JSON.stringify({ alg, kid: "eu-v1" }))}.${b64u(JSON.stringify(claims()))}.${alg === "none" ? "" : b64u("x".repeat(64))}`;
-    await assert.rejects(verifyToken(t, { jwks }), bad, alg);
+    await assert.rejects(verifyToken(t, { jwks, multiApp: true }), bad, alg);
   }
-  await assert.rejects(verifyToken("not-a-token", { jwks }), bad);
-  await assert.rejects(verifyToken("", { jwks }), bad);
+  await assert.rejects(verifyToken("not-a-token", { jwks, multiApp: true }), bad);
+  await assert.rejects(verifyToken("", { jwks, multiApp: true }), bad);
 });
 
 test("verifyToken caches the remote key set and fetches it again once for a new kid", async (t) => {
@@ -132,7 +142,7 @@ test("verifyToken caches the remote key set and fetches it again once for a new 
     assert.equal(url, "https://keys.test/.well-known/jwks.json");
     return new Response(JSON.stringify(served), { status: 200 });
   };
-  const opts = { jwksUrl: "https://keys.test/.well-known/jwks.json", fetch: fetchImpl };
+  const opts = { jwksUrl: "https://keys.test/.well-known/jwks.json", fetch: fetchImpl, multiApp: true };
   const c = () => claims({ iat: now(), exp: now() + 600 });
   await verifyToken(await sign(eu, "eu-v1", c()), opts);
   await verifyToken(await sign(eu, "eu-v1", c()), opts);
@@ -524,9 +534,9 @@ test("labels: a value is a string or a list of strings on users, invitations and
   assert.deepEqual((await fox.lookupInvitation({ token: "fit_eu_1" })).labels, labels);
 
   const { eu, jwks, sign } = await keySet();
-  const c = await verifyToken(await sign(eu, "eu-v1", claims({ labels })), { jwks });
+  const c = await verifyToken(await sign(eu, "eu-v1", claims({ labels })), { jwks, multiApp: true });
   assert.deepEqual(c.labels, labels);
-  assert.equal((await verifyToken(await sign(eu, "eu-v1", claims({ labels: { store: "kadikoy" } })), { jwks })).labels.store, "kadikoy");
+  assert.equal((await verifyToken(await sign(eu, "eu-v1", claims({ labels: { store: "kadikoy" } })), { jwks, multiApp: true })).labels.store, "kadikoy");
 
   const admin = new FoxLoginAdmin({ secretKey: "fk_live_x", fetch: f });
   const made = await admin.users.create("app_1", { email: "a@b.com", country: "DE", labels });

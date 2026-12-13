@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Security fix (fox-operations#3960): `applicationId` is required by default
+
+Every application in a region signs session tokens with the same region key, so a valid
+signature alone never proved which application issued a token. Before this change,
+`verifyToken` (and the Express/Hono/Fastify/Next.js bindings built on it) only compared the
+token's application when a caller explicitly passed `applicationId` — the default accepted
+*any* application's token. A free account could mint a token on its own application, set
+`labels: {role: "admin"}` or a spoofed `email`/`email_verified`, and a victim backend that
+forgot to pass `applicationId` would accept it: privilege escalation / account takeover
+across tenants. Fox Login's own servers were not affected.
+
+- **Breaking:** `verifyToken` now throws `401 missing_application_id` by default unless the
+  caller passes `applicationId` (recommended) or explicitly opts out with `multiApp: true`
+  for a backend that deliberately serves more than one of its own applications and checks
+  `claims.app`/`claims.aud` itself.
+- New `SessionClaims.aud` (optional): the application a token was issued for. `verifyToken`
+  compares `aud`, falling back to the legacy `app` claim for tokens signed before this change.
+- Migration: pass `applicationId: "<your app id>"` to every `verifyToken` call and every
+  server adapter's options (or `multiApp: true` if you intentionally verify tokens from more
+  than one of your own applications and check the audience yourself).
+
 ### Breaking changes (flexible sign-in identifiers)
 
 - **`User.email` is `string | null`.** An account may sign in with a phone number or a username

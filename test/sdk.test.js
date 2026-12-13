@@ -80,13 +80,43 @@ test("verifyToken accepts EdDSA tokens from the key set and rejects others", asy
   const now = Math.floor(Date.now() / 1000);
   const sign = (claims, iss = "https://api.foxlogin.app") =>
     new SignJWT(claims).setProtectedHeader({ alg: "EdDSA", kid: "eu-v1" }).setIssuer(iss).setIssuedAt(now).setExpirationTime(now + 600).setSubject("usr_eu_1").sign(privateKey);
-  const token = await sign({ rgn: "EU", app: "app_1", sid: "ses_1", labels: {} });
-  const claims = await verifyToken(token, { keys });
+  const token = await sign({ rgn: "EU", app: "app_1", aud: "app_1", sid: "ses_1", labels: {} });
+  const claims = await verifyToken(token, { keys, applicationId: "app_1" });
   assert.equal(claims.sub, "usr_eu_1");
   await assert.rejects(verifyToken(token, { keys, applicationId: "app_other" }), (e) => e.code === "wrong_application");
-  await assert.rejects(verifyToken(await sign({}, "https://evil.example"), { keys }), (e) => e.code === "invalid_token");
+  await assert.rejects(verifyToken(await sign({}, "https://evil.example"), { keys, applicationId: "app_1" }), (e) => e.code === "invalid_token");
   const none = `${Buffer.from(JSON.stringify({ alg: "none", kid: "eu-v1" })).toString("base64url")}.${Buffer.from(JSON.stringify({ sub: "x", iss: "https://api.foxlogin.app", exp: now + 600 })).toString("base64url")}.`;
-  await assert.rejects(verifyToken(none, { keys }), (e) => e.code === "invalid_token");
+  await assert.rejects(verifyToken(none, { keys, applicationId: "app_1" }), (e) => e.code === "invalid_token");
+});
+
+// fox-operations#3960: every application in a region signs with the same key, so a token
+// minted by one application must not verify for another by default.
+test("verifyToken requires applicationId by default and rejects cross-tenant tokens", async () => {
+  const { publicKey, privateKey } = await generateKeyPair("EdDSA", { crv: "Ed25519" });
+  const jwk = { ...(await exportJWK(publicKey)), kid: "eu-v1", alg: "EdDSA", use: "sig" };
+  const keys = createLocalJWKSet({ keys: [jwk] });
+  const now = Math.floor(Date.now() / 1000);
+  const sign = (claims) =>
+    new SignJWT(claims).setProtectedHeader({ alg: "EdDSA", kid: "eu-v1" }).setIssuer("https://api.foxlogin.app").setIssuedAt(now).setExpirationTime(now + 600).setSubject("usr_eu_1").sign(privateKey);
+  // A free account on the attacker's own application, with a spoofed admin label.
+  const attackerToken = await sign({ rgn: "EU", app: "app_attacker", aud: "app_attacker", sid: "ses_1", labels: { role: "admin" } });
+
+  // No applicationId and no multiApp opt-in: refused outright, not silently accepted.
+  await assert.rejects(verifyToken(attackerToken, { keys }), (e) => e.code === "missing_application_id");
+  // The victim's backend checks its own application id: refused.
+  await assert.rejects(verifyToken(attackerToken, { keys, applicationId: "app_victim" }), (e) => e.code === "wrong_application");
+  // The attacker's own application accepts its own token (expected, not a vulnerability).
+  const claims = await verifyToken(attackerToken, { keys, applicationId: "app_attacker" });
+  assert.equal(claims.sub, "usr_eu_1");
+  // A legitimate internal multi-app backend may opt out explicitly and compare itself.
+  const multiAppClaims = await verifyToken(attackerToken, { keys, multiApp: true });
+  assert.equal(multiAppClaims.aud, "app_attacker");
+
+  // A token signed before `aud` existed still verifies, falling back to `app`.
+  const legacyToken = await sign({ rgn: "EU", app: "app_legacy", sid: "ses_2", labels: {} });
+  const legacy = await verifyToken(legacyToken, { keys, applicationId: "app_legacy" });
+  assert.equal(legacy.sub, "usr_eu_1");
+  await assert.rejects(verifyToken(legacyToken, { keys, applicationId: "app_other" }), (e) => e.code === "wrong_application");
 });
 
 test("admin client sends the API key and maps 409", async () => {

@@ -107,6 +107,9 @@ export interface SessionClaims {
   sub: string;
   rgn: Region;
   app: string;
+  /** Audience: the application this token was issued for (= `app`). Absent in tokens signed
+   *  before fox-operations#3960; `verifyToken` falls back to `app` in that case. */
+  aud?: string;
   sid: string;
   /** Each value is a string or a list of strings. */
   labels: Labels;
