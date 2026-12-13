@@ -8,6 +8,7 @@
   `/magic-link`, `/passkeys`, `/mfa`, `/sms`, `/hosted`, `/invitations`. Unused ones are left out
   of the bundle (a core-only bundle is about 28 KB minified against 42 KB for everything).
   `FoxLogin` from `foxlogin` (or `foxlogin/frontend/all`) keeps every method and is unchanged.
+- Passkeys: a page whose origin does not fit the application's `passkeys.rp_id` / `origins` now throws `passkey_origin_mismatch` (was `passkey_cancelled`).
 - `handleRedirect` from `foxlogin/frontend/social` handles social returns only; magic links have
   `handleMagicLinkRedirect`. `FoxLogin.handleRedirect` still does both.
 - `FOXLOGIN_BASE_URL` environment variable: the deployment root (e.g. `https://api-staging.foxlogin.app`) where the discovery document is read, for `FoxLogin`, `FoxLoginAdmin` and `verifyToken`. Explicit `baseUrl` / `discoveryUrl` options win.

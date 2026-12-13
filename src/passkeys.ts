@@ -20,6 +20,10 @@ async function webauthn(kind: "create" | "get", options: { publicKey: Record<str
   try {
     cred = kind === "create" ? await creds.create({ publicKey }) : await creds.get({ publicKey });
   } catch (cause) {
+    // SecurityError: the application's passkeys.rp_id / origins do not match this page. Not a cancel.
+    if ((cause as { name?: string } | null)?.name === "SecurityError") {
+      throw new FoxLoginError({ status: 0, code: "passkey_origin_mismatch", message: `This page's origin cannot use the application's passkey domain (passkeys.rp_id / origins in the dashboard): ${cause instanceof Error ? cause.message : String(cause)}`, retryable: false });
+    }
     throw new FoxLoginError({ status: 0, code: "passkey_cancelled", message: `The passkey prompt did not finish: ${cause instanceof Error ? cause.message : String(cause)}`, retryable: true });
   }
   const c = cred as { toJSON?: () => Record<string, unknown> } | null;
