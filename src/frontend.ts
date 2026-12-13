@@ -1,0 +1,27 @@
+// foxlogin/frontend: the browser / app client, smallest form.
+//
+//   import { FoxLoginFrontend } from "foxlogin/frontend";
+//   import { registerPasskey } from "foxlogin/frontend/passkeys"; // only if you use passkeys
+//
+// FoxLoginFrontend has sign-up, sign-in (password, email code), password reset, the second
+// sign-in step with a code, tokens, profile and sessions. Every other feature is its own module
+// of functions that take the client as their first argument, so a bundler leaves out what the
+// application does not import:
+//   foxlogin/frontend/social       Google, Microsoft, GitHub, Apple; account linking
+//   foxlogin/frontend/magic-link   sign-in links by email
+//   foxlogin/frontend/passkeys     passkeys (WebAuthn)
+//   foxlogin/frontend/mfa          authenticator app, SMS second factor, step-up
+//   foxlogin/frontend/sms          sign-in with an SMS code
+//   foxlogin/frontend/hosted       the hosted sign-in pages
+//   foxlogin/frontend/invitations  invitation links
+// `FoxLogin` from "foxlogin" (or "foxlogin/frontend/all") is the same client with every
+// feature as a method.
+export { FoxLoginFrontend, memoryStorage, localStorageStorage, regionFromPublishableKey } from "./client.js";
+export type { FoxLoginOptions, SessionStorage, AuthState, AppConfig, FieldRule, HostedPage, ClientRequestOptions } from "./client.js";
+export { createPkce } from "./pkce.js";
+export { BASE_URL_ENV } from "./discovery.js";
+export type { DiscoveryDocument, DiscoveryOperation, DiscoveryRegion, RequestOptions, ServerKind } from "./discovery.js";
+export { FoxLoginError, refusalOf } from "./errors.js";
+export type { FoxRefusal } from "./errors.js";
+export { isValidEmail, isValidPhone, isValidUsername, normalizePhone } from "./validate.js";
+export type { User, Session, TokenPair, SessionClaims, Region, SignInResult, MfaRequired, MfaFactor, GoogleProfileRequired, Passkey, PasskeyChallenge, InvitationInfo, SocialProvider, StepUpResult, Labels, TwoFactorStatus, OwnSession, LinkRequired, MagicLinkResult, RedirectResult } from "./types.js";

@@ -25,6 +25,39 @@ reads the document's issuer and key sets from it. Its host is trusted by the hos
 Precedence: explicit `baseUrl` / `discoveryUrl` option > `FOXLOGIN_BASE_URL` > built-in hosts.
 Platforms without a process environment (browsers, mobile apps) skip it.
 
+
+## Frontend and server split (all SDKs)
+
+Every SDK has two main entry points, named **Frontend** and **Server**, so a developer (and an
+AI agent) sees at the import which side the code is for:
+
+- **Frontend** (publishable key, browser / mobile / desktop app): the core client
+  `FoxLoginFrontend` with configuration, sign-up (one call and in steps), password and
+  email-code sign-in, password reset, the second sign-in step with a code (`verifyMfa`),
+  tokens and refresh, profile, own sessions, sign-out.
+- **Server** (secret or organization key, backend only): `FoxLoginServer` (the Management API
+  client; the old admin class name stays as an alias) and token verification.
+- **Feature modules** of the frontend, each importable on its own: `social` (Google,
+  Microsoft, GitHub, Apple, social return page, account linking), `magic-link`, `passkeys`,
+  `mfa` (TOTP, SMS second factor, step-up), `sms` (SMS sign-in), `hosted`, `invitations`.
+  A feature is functions (or extension methods) that take the core client; code that does
+  not import a feature does not carry it after compilation or bundling.
+- The all-in-one frontend class of earlier versions (`FoxLogin`) stays, built on the split.
+- An SDK whose platform has only one side (a mobile-only SDK, a backend-only SDK) ships only
+  that side, under the same names.
+
+Per language: JS `foxlogin/frontend`, `foxlogin/frontend/<feature>`, `foxlogin/server`
+(subpath exports, `sideEffects: false`); Python `foxlogin.frontend`,
+`foxlogin.frontend.<feature>`, `foxlogin.server`; Go packages `.../frontend`,
+`.../frontend/<feature>`, `.../server`; Rust cargo features `frontend`, `server` and one per
+feature, modules `frontend::<feature>`, `server`; Java/Kotlin packages `app.foxlogin.frontend`,
+`app.foxlogin.frontend.<feature>`, `app.foxlogin.server` (R8/ProGuard drop the unused);
+.NET namespaces `FoxLogin.Frontend`, `FoxLogin.Frontend.<Feature>`, `FoxLogin.Server`
+(trimming-safe, extension methods); Dart libraries `package:foxlogin/frontend.dart`,
+`package:foxlogin/frontend/<feature>.dart`, `package:foxlogin/server.dart`; Swift package
+products/targets `FoxLoginFrontend`, `FoxLogin<Feature>`, `FoxLoginServer`; PHP namespaces
+`FoxLogin\Frontend`, `FoxLogin\Server`; Ruby `foxlogin/frontend`, `foxlogin/server`.
+
 ## 1. Client part (browser, mobile, desktop) — publishable key
 
 Header on every call: `X-Fox-Publishable-Key: <pk>`. JSON bodies. Errors use the envelope

@@ -9,6 +9,53 @@ npm install foxlogin
 
 Works in browsers and Node.js 20+. ESM, typed.
 
+## Two entry points: frontend and server
+
+| Import | Runs in | Key | What it has |
+|---|---|---|---|
+| `foxlogin/frontend` | browser, app | publishable `pk_live_…` | `FoxLoginFrontend`: sign-up, sign-in (password, email code), password reset, second step with a code, tokens, profile, sessions |
+| `foxlogin/frontend/<feature>` | browser, app | publishable | one feature each, see below |
+| `foxlogin/server` | your backend only | secret `sk_live_…` | `FoxLoginServer` (Management API), `verifyToken` |
+
+Each feature is a module of functions that take the client as their first argument. Import
+only the ones the application uses; a bundler leaves the others out (`sideEffects: false`):
+
+| Module | Functions |
+|---|---|
+| `foxlogin/frontend/social` | `signInWithGoogle`, `signInWithProvider` (Microsoft, GitHub, Apple), `handleRedirect`, `completeGoogleSignUp`, `sendLinkCode`, `linkAccount` |
+| `foxlogin/frontend/magic-link` | `sendMagicLink`, `handleMagicLinkRedirect`, `signInWithMagicLink`, `signInWithMagicLinkCode` |
+| `foxlogin/frontend/passkeys` | `signInWithPasskey`, `registerPasskey`, `listPasskeys`, `renamePasskey`, `deletePasskey`, `verifyMfaWithPasskey` |
+| `foxlogin/frontend/mfa` | `setupTotp`, `enableTotp`, `disableTotp`, `setupSmsMfa`, `enableSmsMfa`, `sendMfaSmsCode`, `removeSmsMfa`, `stepUp`, `sendStepUpSmsCode` |
+| `foxlogin/frontend/sms` | `sendSmsCode`, `signInWithSms` |
+| `foxlogin/frontend/hosted` | `signInWithHostedPage`, `handleHostedRedirect`, `hostedSignOutUrl`, … |
+| `foxlogin/frontend/invitations` | `lookupInvitation`, `acceptInvitation` |
+
+```ts
+// Browser
+import { FoxLoginFrontend } from "foxlogin/frontend";
+import { signInWithGoogle, handleRedirect } from "foxlogin/frontend/social";
+
+const fox = new FoxLoginFrontend({ publishableKey: "pk_live_eu_…" });
+await fox.signIn({ identifier, password });
+signInWithGoogle(fox, { redirectUri: "https://your.app/auth/callback" });
+// on /auth/callback:
+await handleRedirect(fox);
+```
+
+```ts
+// Backend
+import { FoxLoginServer, verifyToken } from "foxlogin/server";
+
+const claims = await verifyToken(bearer, { applicationId: "app_…" });
+const fox = new FoxLoginServer({ secretKey: process.env.FOXLOGIN_SECRET_KEY! });
+const user = await fox.users.get("app_…", claims.sub);
+```
+
+`FoxLogin` (from `foxlogin` or `foxlogin/frontend/all`) is `FoxLoginFrontend` with every
+feature as a method, `fox.registerPasskey()` instead of `registerPasskey(fox)`. The examples
+below use it; each method has the same-named function in the module above. `FoxLoginAdmin`
+is the same class as `FoxLoginServer`.
+
 ## In the browser or app: sign users in
 
 ```ts

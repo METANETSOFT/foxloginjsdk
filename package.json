@@ -38,6 +38,42 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./frontend": {
+      "types": "./dist/frontend.d.ts",
+      "import": "./dist/frontend.js"
+    },
+    "./frontend/all": {
+      "types": "./dist/frontend-all.d.ts",
+      "import": "./dist/frontend-all.js"
+    },
+    "./frontend/social": {
+      "types": "./dist/social.d.ts",
+      "import": "./dist/social.js"
+    },
+    "./frontend/magic-link": {
+      "types": "./dist/magic-link.d.ts",
+      "import": "./dist/magic-link.js"
+    },
+    "./frontend/passkeys": {
+      "types": "./dist/passkeys.d.ts",
+      "import": "./dist/passkeys.js"
+    },
+    "./frontend/mfa": {
+      "types": "./dist/mfa.d.ts",
+      "import": "./dist/mfa.js"
+    },
+    "./frontend/sms": {
+      "types": "./dist/sms.d.ts",
+      "import": "./dist/sms.js"
+    },
+    "./frontend/hosted": {
+      "types": "./dist/hosted.d.ts",
+      "import": "./dist/hosted.js"
+    },
+    "./frontend/invitations": {
+      "types": "./dist/invitations.d.ts",
+      "import": "./dist/invitations.js"
+    },
     "./server": {
       "types": "./dist/server.d.ts",
       "import": "./dist/server.js"
@@ -47,7 +83,7 @@
   "types": "./dist/index.d.ts",
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && tsc -p test/types/tsconfig.json && node --test test/sdk.test.js test/v010.test.js test/catchup.test.js test/regions.test.js test/discovery.test.js test/v011.test.js test/baseurl-env.test.js",
+    "test": "npm run build && tsc -p test/types/tsconfig.json && node --test test/sdk.test.js test/v010.test.js test/catchup.test.js test/regions.test.js test/discovery.test.js test/v011.test.js test/baseurl-env.test.js test/split.test.js",
     "prepublishOnly": "npm test"
   },
   "dependencies": {

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Frontend and server entry points.** `foxlogin/frontend` (`FoxLoginFrontend`, the core
+  client) and `foxlogin/server` (`FoxLoginServer` = `FoxLoginAdmin`, `verifyToken`). Features
+  are separate modules of functions taking the client first: `foxlogin/frontend/social`,
+  `/magic-link`, `/passkeys`, `/mfa`, `/sms`, `/hosted`, `/invitations`. Unused ones are left out
+  of the bundle (a core-only bundle is about 28 KB minified against 42 KB for everything).
+  `FoxLogin` from `foxlogin` (or `foxlogin/frontend/all`) keeps every method and is unchanged.
+- `handleRedirect` from `foxlogin/frontend/social` handles social returns only; magic links have
+  `handleMagicLinkRedirect`. `FoxLogin.handleRedirect` still does both.
 - `FOXLOGIN_BASE_URL` environment variable: the deployment root (e.g. `https://api-staging.foxlogin.app`) where the discovery document is read, for `FoxLogin`, `FoxLoginAdmin` and `verifyToken`. Explicit `baseUrl` / `discoveryUrl` options win.
 
 ## 0.11.0-beta.2 — 2026-12-13

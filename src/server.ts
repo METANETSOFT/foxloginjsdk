@@ -575,3 +575,10 @@ export class FoxLoginAdmin {
       }),
   };
 }
+
+/**
+ * `FoxLoginServer` is `FoxLoginAdmin` under the name that pairs with `FoxLoginFrontend`:
+ * `import { FoxLoginServer, verifyToken } from "foxlogin/server"`. Server only.
+ */
+export { FoxLoginAdmin as FoxLoginServer };
+export type { AdminOptions as FoxLoginServerOptions };
