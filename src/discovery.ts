@@ -4,6 +4,23 @@ import { FoxLoginError } from "./errors.js";
 export const DISCOVERY_PATH = "/.well-known/foxlogin-configuration";
 /** The one built-in address: the Management API host. */
 export const DEFAULT_DISCOVERY_BASE = "https://api.foxlogin.app";
+
+/** The environment variable that overrides the deployment's base URL (e.g. staging). */
+export const BASE_URL_ENV = "FOXLOGIN_BASE_URL";
+
+/**
+ * `FOXLOGIN_BASE_URL` from the environment (Node, Bun, Deno with `process`), without trailing
+ * slashes; `undefined` when unset, empty, or there is no `process` (browsers). It names the
+ * deployment's root, where the discovery document is served (`https://api-staging.foxlogin.app`).
+ */
+export function envBaseUrl(): string | undefined {
+  try {
+    const v = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.[BASE_URL_ENV];
+    return typeof v === "string" && v.trim() ? v.trim().replace(/\/+$/, "") : undefined;
+  } catch {
+    return undefined;
+  }
+}
 export const DEFAULT_ISSUER = "https://api.foxlogin.app";
 export const DEFAULT_JWKS_URI = "https://api.foxlogin.app/.well-known/jwks.json";
 /** Format versions of the document this SDK reads. */

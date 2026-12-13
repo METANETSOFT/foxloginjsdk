@@ -1,6 +1,6 @@
 import { importJWK, jwtVerify, type JWTVerifyGetKey } from "jose";
 import { ml_dsa44 } from "@noble/post-quantum/ml-dsa.js";
-import { DEFAULT_DISCOVERY_BASE, DEFAULT_JWKS_URI, Discovery, HostPolicy, fillPath, operationOf, type DiscoveryDocument, type RequestOptions } from "./discovery.js";
+import { DEFAULT_DISCOVERY_BASE, DEFAULT_JWKS_URI, Discovery, envBaseUrl, HostPolicy, fillPath, operationOf, type DiscoveryDocument, type RequestOptions } from "./discovery.js";
 import { FoxLoginError, request } from "./errors.js";
 import type { Labels, Passkey, Provider, SessionClaims, SocialProvider, User, UserInvitation } from "./types.js";
 
@@ -49,7 +49,7 @@ export interface VerifyOptions {
    * `jwks` or `keys` (keys pinned by you, no document is read) https://api.foxlogin.app.
    */
   issuer?: string;
-  /** Where to read the discovery document. Default https://api.foxlogin.app. Its host is trusted. */
+  /** Where to read the discovery document. Default: `FOXLOGIN_BASE_URL`, else https://api.foxlogin.app. Its host is trusted. */
   discoveryUrl?: string;
   /** Extra hosts the discovery document may name (see the README, "Hosts and paths"). */
   allowedHosts?: string[];
@@ -90,13 +90,15 @@ const discoveries = new WeakMap<object, Map<string, Discovery>>();
 /** The shared discovery client for these options (server side: `If-None-Match`, memory only). */
 export function serverDiscovery(opts: { discoveryUrl?: string; baseUrl?: string; allowedHosts?: string[]; fetch?: typeof fetch }): Discovery {
   const raw = opts.fetch ?? globalThis.fetch;
-  const url = opts.discoveryUrl ?? opts.baseUrl ?? DEFAULT_DISCOVERY_BASE;
+  // Explicit options win; then FOXLOGIN_BASE_URL; then the built-in host.
+  const env = opts.discoveryUrl || opts.baseUrl ? undefined : envBaseUrl();
+  const url = opts.discoveryUrl ?? opts.baseUrl ?? env ?? DEFAULT_DISCOVERY_BASE;
   const key = `${url}|${(opts.baseUrl ?? "")}|${(opts.allowedHosts ?? []).join(",")}`;
   let byKey = discoveries.get(raw);
   if (!byKey) discoveries.set(raw, (byKey = new Map()));
   let d = byKey.get(key);
   if (!d) {
-    d = new Discovery({ url, fetch: (opts.fetch ?? globalThis.fetch.bind(globalThis)) as typeof fetch, policy: new HostPolicy([opts.discoveryUrl, opts.baseUrl], opts.allowedHosts), browser: false });
+    d = new Discovery({ url, fetch: (opts.fetch ?? globalThis.fetch.bind(globalThis)) as typeof fetch, policy: new HostPolicy([opts.discoveryUrl, opts.baseUrl, env], opts.allowedHosts), browser: false });
     byKey.set(key, d);
   }
   return d;
@@ -350,6 +352,7 @@ export interface AdminOptions {
   /**
    * Management API host instead of the discovery document's `management_api` (tests,
    * self-hosting). The document is then read from this host, whose host is trusted.
+   * Default: the `FOXLOGIN_BASE_URL` environment variable when set (and no `discoveryUrl`).
    */
   baseUrl?: string;
   /** Where to read the discovery document. Default: `baseUrl`, else https://api.foxlogin.app. */
@@ -379,7 +382,8 @@ export class FoxLoginAdmin {
       });
     }
     this.key = key;
-    this.base = opts.baseUrl ? opts.baseUrl.replace(/\/+$/, "") : null;
+    const base = opts.baseUrl ?? (opts.discoveryUrl ? undefined : envBaseUrl());
+    this.base = base ? base.replace(/\/+$/, "") : null;
     this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
     this.discovery = serverDiscovery({ discoveryUrl: opts.discoveryUrl, baseUrl: this.base ?? undefined, allowedHosts: opts.allowedHosts, fetch: opts.fetch });
   }

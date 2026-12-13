@@ -1,4 +1,4 @@
-import { Discovery, HostPolicy, builtinRegionHost, fillPath, inBrowser, operationOf, type DiscoveryDocument, type RequestOptions } from "./discovery.js";
+import { Discovery, HostPolicy, builtinRegionHost, envBaseUrl, fillPath, inBrowser, operationOf, type DiscoveryDocument, type RequestOptions } from "./discovery.js";
 import { FoxLoginError, request } from "./errors.js";
 import type { InvitationInfo, LinkRequired, MagicLinkResult, MfaRequired, OwnSession, Passkey, PasskeyChallenge, RedirectResult, Session, SignInResult, SocialProvider, StepUpResult, TokenPair, User } from "./types.js";
 import { isValidEmail, normalizePhone } from "./validate.js";
@@ -35,7 +35,9 @@ export interface FoxLoginOptions {
   baseUrl?: string;
   /**
    * Where to read the discovery document (`/.well-known/foxlogin-configuration`): a full URL or
-   * a host. Default: `baseUrl`, else the host of the publishable key's region. Its host is
+   * a host. Default: `baseUrl`, else the `FOXLOGIN_BASE_URL` environment variable (the
+   * deployment root, e.g. `https://api-staging.foxlogin.app`; read where `process.env` exists),
+   * else the host of the publishable key's region. Its host is
    * trusted by the host check.
    */
   discoveryUrl?: string;
@@ -250,10 +252,13 @@ export class FoxLogin {
     this.baseUrl = this.explicitBase ?? builtinRegionHost(regionFromPublishableKey(opts.publishableKey));
     this.storage = opts.storage ?? memoryStorage();
     this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
+    // FOXLOGIN_BASE_URL (server-side rendering, Node scripts) names the deployment root, where the
+    // document is read; region hosts then come from the document. Explicit options win.
+    const env = opts.baseUrl || opts.discoveryUrl ? undefined : envBaseUrl();
     this.discovery = new Discovery({
-      url: opts.discoveryUrl ?? this.baseUrl,
+      url: opts.discoveryUrl ?? env ?? this.baseUrl,
       fetch: this.fetchImpl,
-      policy: new HostPolicy([opts.baseUrl, opts.discoveryUrl], opts.allowedHosts),
+      policy: new HostPolicy([opts.baseUrl, opts.discoveryUrl, env], opts.allowedHosts),
       browser: inBrowser(),
       store: this.storage,
     });

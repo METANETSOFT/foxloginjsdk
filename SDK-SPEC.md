@@ -16,6 +16,15 @@ language's conventions (camelCase, snake_case, PascalCase) but keep these meanin
 `https://<region>.auth.foxlogin.app`. The developer never passes a region. A `baseUrl` option
 overrides the host (tests, self-hosting).
 
+**`FOXLOGIN_BASE_URL` environment variable.** Every SDK that runs where environment variables
+exist reads `FOXLOGIN_BASE_URL` (trimmed; empty means unset; trailing `/` removed). It names
+the deployment root where the discovery document is served (e.g.
+`https://api-staging.foxlogin.app`): the client reads the document there and takes region
+hosts from it, the admin client uses it as the Management API base, and token verification
+reads the document's issuer and key sets from it. Its host is trusted by the host check.
+Precedence: explicit `baseUrl` / `discoveryUrl` option > `FOXLOGIN_BASE_URL` > built-in hosts.
+Platforms without a process environment (browsers, mobile apps) skip it.
+
 ## 1. Client part (browser, mobile, desktop) — publishable key
 
 Header on every call: `X-Fox-Publishable-Key: <pk>`. JSON bodies. Errors use the envelope
