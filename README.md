@@ -16,6 +16,7 @@ Works in browsers and Node.js 20+. ESM, typed.
 | `foxlogin/frontend` | browser, app | publishable `pk_live_…` | `FoxLoginFrontend`: sign-up, sign-in (password, email code), password reset, second step with a code, tokens, profile, sessions |
 | `foxlogin/frontend/<feature>` | browser, app | publishable | one feature each, see below |
 | `foxlogin/server` | your backend only | secret `sk_live_…` | `FoxLoginServer` (Management API), `verifyToken` |
+| `foxlogin/react`, `/next`, `/vue`, `/svelte`, `/express`, `/hono`, `/fastify` | your framework | publishable on the client; none on the server | bindings, see [Frameworks](#frameworks) |
 
 Each feature is a module of functions that take the client as their first argument. Import
 only the ones the application uses; a bundler leaves the others out (`sideEffects: false`):
@@ -428,6 +429,164 @@ key it gets, the link a person opens to claim that organization:
 ```ts
 const { claim_url } = await org.organization.claimLink(); // 409 already_claimed, 404 not_agent_account
 ```
+
+## Frameworks
+
+The framework bindings are in the same package, one subpath each. Each framework is an optional
+peer dependency: install it as usual, nothing else. The core entry points do not load them.
+
+| Import | For | What it has |
+|---|---|---|
+| `foxlogin/react` | React 18+, React Native | `FoxLoginProvider`, `useFoxLogin`, `useAuth`, `useUser`, `SignedIn`, `SignedOut`, `Protect`, `withAuth` |
+| `foxlogin/next/client` | Next.js, client components | everything of `foxlogin/react` (marked `"use client"`), `FoxLoginSessionSync` |
+| `foxlogin/next` | Next.js, server side (App Router) | `auth`, `requireAuth`, `getSession`, `withSession`, `foxLoginProxy`, `sessionRoute` |
+| `foxlogin/express` | Express 4, 5 | `requireAuth`, `optionalAuth` (`req.foxUser`) |
+| `foxlogin/hono` | Hono 4 (Workers, Deno, Bun, Node) | `requireAuth`, `optionalAuth` (`c.var.foxUser`) |
+| `foxlogin/fastify` | Fastify 4, 5 | plugin `foxLogin` (`app.foxAuth`, `request.foxUser`), `requireAuth`, `optionalAuth` |
+| `foxlogin/vue` | Vue 3.3+ | plugin `createFoxLogin`, `useFoxLogin`, `useAuth`, `useUser` |
+| `foxlogin/svelte` | Svelte 3–5, SvelteKit | `foxLoginStores` (`auth`, `user`, `isSignedIn`) |
+
+The UI bindings show the state `loading` until the stored session has been read, and always
+while rendering on a server, so server and client markup match. They never touch `window` on
+import. The server bindings read the access token from `Authorization: Bearer …`, else from the
+`foxlogin_token` cookie (`cookieName` changes it, `false` reads the header only), verify it
+with `verifyToken` (same options, e.g. `applicationId`), and answer 401
+`{ "error": { "code", "message" } }` without a valid one. None of them needs the secret key.
+
+### React
+
+```tsx
+import { FoxLoginProvider, useAuth, useFoxLogin, SignedIn, SignedOut, Protect } from "foxlogin/react";
+import type { FoxLogin } from "foxlogin";
+
+<FoxLoginProvider options={{ publishableKey: "pk_live_eu_…" }}>   {/* or client={fox} */}
+  <SignedOut><SignInForm /></SignedOut>
+  <SignedIn><Account /></SignedIn>
+  <Protect fallback={<p>Sign in first</p>} condition={(u) => u.email_verified}><Billing /></Protect>
+</FoxLoginProvider>
+
+function Account() {
+  const { user, getToken, signOut } = useAuth();   // status: "loading" | "signed_in" | "signed_out"
+  const fox = useFoxLogin<FoxLogin>();             // the client: fox.registerPasskey(), …
+  const loadOrders = async () => fetch("/api/orders", { headers: { authorization: `Bearer ${await getToken()}` } });
+  return <button onClick={signOut}>Sign out {user?.email}</button>;
+}
+```
+
+`<Protect>` and `withAuth(Component)` only hide UI. Check the token on the server.
+
+### Next.js (App Router)
+
+The access token reaches the server in one of two ways, and the helpers read both (the header first):
+
+1. **`Authorization: Bearer`** on your own `fetch` calls to Route Handlers (`await getToken()`).
+   Nothing else to set up.
+2. **An httpOnly cookie**, for Server Components and Server Actions, which only see cookies.
+   `<FoxLoginSessionSync>` posts the access token to a Route Handler after sign-in and after
+   every refresh; the handler verifies it and sets it as `foxlogin_token` (`HttpOnly`, `Secure`
+   except in development, `SameSite=Lax`, `Path=/`, expiring with the token). Sign-out clears it.
+   Only the short-lived access token is in the cookie, never the refresh token, which stays in
+   the client's `storage`.
+
+```tsx
+// app/api/foxlogin/session/route.ts
+import { sessionRoute } from "foxlogin/next";
+export const { POST, DELETE } = sessionRoute({ applicationId: "app_…" });
+
+// app/providers.tsx
+"use client";
+import { useRouter } from "next/navigation";
+import { FoxLoginProvider, FoxLoginSessionSync } from "foxlogin/next/client";
+export function Providers({ children }: { children: React.ReactNode }) {
+  const router = useRouter();
+  return (
+    <FoxLoginProvider options={{ publishableKey: process.env.NEXT_PUBLIC_FOXLOGIN_KEY! }}>
+      <FoxLoginSessionSync onChange={() => router.refresh()} />
+      {children}
+    </FoxLoginProvider>
+  );
+}
+
+// app/dashboard/page.tsx (Server Component); the same in a Server Action
+import { requireAuth } from "foxlogin/next";
+export default async function Page() {
+  const session = await requireAuth({ applicationId: "app_…", redirectTo: "/sign-in" });
+  return <p>Hello {session.sub}</p>;
+}
+
+// app/api/orders/route.ts
+import { withSession } from "foxlogin/next";
+export const GET = withSession(async (req, { session }) => Response.json(await ordersOf(session.sub)), { applicationId: "app_…" });
+
+// proxy.ts (Next.js 16; middleware.ts before, the Edge runtime works)
+import { foxLoginProxy } from "foxlogin/next";
+export const proxy = foxLoginProxy({ protect: ["/dashboard"], signInUrl: "/sign-in", applicationId: "app_…" });
+export const config = { matcher: ["/((?!_next/|favicon.ico).*)"] };
+```
+
+- `auth()` returns the claims or null; `getSession(req)` the same for a `Request`.
+- A request authenticated by the cookie with a method other than GET/HEAD/OPTIONS must come
+  from the same site (`Origin`, else `Sec-Fetch-Site`), against cross-site request forgery
+  (`checkOrigin: false` turns this off). Server Actions also have Next.js's own check.
+- The proxy redirects page requests to `signInUrl?redirect_url=…` and answers 401 for `/api/…`;
+  it is the first gate only: load data with `auth()` / `withSession` anyway.
+- The cookie lives as long as the access token. A tab that is open refreshes it; after a long
+  absence the first server render is signed out until the client has refreshed the session and
+  `onChange` re-renders. With the default in-memory `storage` the client session (and so the
+  cookie) ends on reload; pass a persistent `storage` to keep users signed in.
+- Verification uses Web Crypto only (EdDSA through `jose`, ML-DSA-44 in plain JavaScript), so
+  every helper runs on the Node.js and Edge runtimes. An ML-DSA-44 token makes a cookie of about
+  3.5 KB, under the 4 KB browser limit.
+
+### Express, Hono, Fastify
+
+```ts
+import { requireAuth } from "foxlogin/express";
+app.get("/api/me", requireAuth({ applicationId: "app_…" }), (req, res) => res.json({ id: req.foxUser!.sub }));
+```
+
+```ts
+import { requireAuth } from "foxlogin/hono";
+app.use("/api/*", requireAuth({ applicationId: "app_…" }));
+app.get("/api/me", (c) => c.json({ id: c.var.foxUser.sub }));
+// Cloudflare Workers (no process.env): options from the bindings
+app.use("/api/*", requireAuth((c) => ({ applicationId: "app_…", discoveryUrl: c.env.FOXLOGIN_BASE_URL })));
+```
+
+```ts
+import { foxLogin } from "foxlogin/fastify";
+await app.register(foxLogin, { applicationId: "app_…" });
+app.get("/api/me", { preHandler: app.foxAuth }, async (req) => ({ id: req.foxUser!.sub }));
+```
+
+`optionalAuth` goes on without a token (`foxUser` null). For a sensitive action add
+`requireFreshAuth(req.foxUser, { maxAge: 300 })` (re-exported by each module).
+
+### Vue
+
+```ts
+import { createFoxLogin, useAuth } from "foxlogin/vue";
+app.use(createFoxLogin({ publishableKey: "pk_live_eu_…" }));   // or createFoxLogin(fox)
+
+// in setup():
+const { isSignedIn, user, getToken, signOut } = useAuth();   // computed refs + functions
+```
+
+### Svelte / SvelteKit
+
+```ts
+// src/lib/auth.ts
+import { FoxLoginFrontend } from "foxlogin/frontend";
+import { foxLoginStores } from "foxlogin/svelte";
+export const fox = new FoxLoginFrontend({ publishableKey: "pk_live_eu_…" });
+export const { auth, user, isSignedIn } = foxLoginStores(fox);
+```
+
+```svelte
+{#if $auth.status === "signed_in"}Hello {$user?.email}{:else if $auth.isLoaded}<SignIn />{/if}
+```
+
+The stores keep the Svelte store contract without importing `svelte`.
 
 ## Hosts and paths: the discovery document
 

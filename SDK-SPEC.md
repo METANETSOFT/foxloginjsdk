@@ -237,6 +237,39 @@ error codes into a typed value and returns nothing for every other error:
 `requireFreshAuth(claims, {maxAge?, mfa?, mfaMaxAge?})` raises `step_up_required` (status 403,
 `details.factor` `password` or `mfa`) unless `auth_time` / `mfa` / `mfa_time` are recent enough.
 
+## Framework bindings
+
+SDKs for languages with popular web frameworks ship thin bindings in the same package, one
+import each, with the framework as an optional dependency; the core entry points never load
+them. JS: `foxlogin/react`, `foxlogin/next` + `foxlogin/next/client`, `foxlogin/vue`,
+`foxlogin/svelte`, `foxlogin/express`, `foxlogin/hono`, `foxlogin/fastify`.
+
+- **UI bindings** expose the client and its state `{status, isLoaded, isSignedIn, user}` with
+  `status` `loading` → `signed_in` | `signed_out`. `loading` lasts until the stored session has
+  been read and is the only state while rendering on a server (no session leaks between
+  requests, server and client markup match). A token refresh that does not change the user is
+  not a state change. No access to `window` (or the platform's equivalent) at import time.
+  Components that show or hide UI by state (`SignedIn`, `SignedOut`, `Protect`) are UI only;
+  the data is protected on the server.
+- **Server bindings** read the access token from `Authorization: Bearer <token>`, else from the
+  cookie `foxlogin_token` (name configurable, cookie reading can be turned off), verify it with
+  `verifyToken` (same options), attach the claims to the request (`foxUser` where the framework
+  has request state) and answer `401 {"error": {"code", "message"}}` (`signed_out` without a
+  token, `invalid_token`, `wrong_application`) unless the route is optional. No secret key.
+- **Cookie transport** (frameworks that render on the server, e.g. Next.js): a route handler
+  takes the access token only from `Authorization: Bearer` (never from a cookie or form field),
+  verifies it and sets it as an `HttpOnly; SameSite=Lax; Path=/` cookie, `Secure` except in
+  development, `Max-Age` = the token's remaining lifetime; `DELETE` clears it. Both answer
+  `{signedIn, changed}`, `changed` meaning the server now sees another user or session (or
+  none). The client binding posts the token after sign-in and each refresh and deletes the
+  cookie on sign-out. The refresh token never leaves the client's storage. A request
+  authenticated by the cookie with an unsafe method must come from the same site (`Origin`,
+  else `Sec-Fetch-Site`), unless turned off (`403 cross_site_request`).
+- **Route protection** (middleware / proxy): a path list or predicate; signed-out page
+  requests are redirected to a same-site sign-in path with `redirect_url`, API paths get 401.
+- Server bindings work wherever `verifyToken` works; for JS that includes Edge runtimes (Web
+  Crypto only, no Node APIs).
+
 ## Packaging
 
 - License MIT, README with install + 10-line quick start (client and server), CHANGELOG, CI

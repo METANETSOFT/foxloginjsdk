@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Framework bindings in the same package** (each framework an optional peer dependency;
+  the core entry points and their size are unchanged): `foxlogin/react` (`FoxLoginProvider`,
+  `useFoxLogin`, `useAuth`, `useUser`, `SignedIn`, `SignedOut`, `Protect`, `withAuth`;
+  `useSyncExternalStore`, SSR-safe); `foxlogin/next` (`auth`, `requireAuth`, `getSession`,
+  `withSession`, `foxLoginProxy` for `proxy.ts` / `middleware.ts`, `sessionRoute` for the
+  httpOnly session cookie) and `foxlogin/next/client` (the React bindings plus
+  `FoxLoginSessionSync`); `foxlogin/express`, `foxlogin/hono`, `foxlogin/fastify`
+  (`requireAuth`, `optionalAuth`; the Fastify plugin `foxLogin`); `foxlogin/vue`
+  (`createFoxLogin`, `useAuth`, `useUser`, `useFoxLogin`); `foxlogin/svelte`
+  (`foxLoginStores`). Server bindings read `Authorization: Bearer`, else the `foxlogin_token`
+  cookie, and verify with `verifyToken`; no secret key.
 - **Frontend and server entry points.** `foxlogin/frontend` (`FoxLoginFrontend`, the core
   client) and `foxlogin/server` (`FoxLoginServer` = `FoxLoginAdmin`, `verifyToken`). Features
   are separate modules of functions taking the client first: `foxlogin/frontend/social`,

@@ -20,7 +20,14 @@
     "data-residency",
     "kvkk",
     "gdpr",
-    "foxlogin"
+    "foxlogin",
+    "react",
+    "nextjs",
+    "vue",
+    "svelte",
+    "express",
+    "hono",
+    "fastify"
   ],
   "type": "module",
   "engines": {
@@ -77,21 +84,90 @@
     "./server": {
       "types": "./dist/server.d.ts",
       "import": "./dist/server.js"
+    },
+    "./react": {
+      "types": "./dist/react.d.ts",
+      "import": "./dist/react.js"
+    },
+    "./next": {
+      "types": "./dist/next.d.ts",
+      "import": "./dist/next.js"
+    },
+    "./next/client": {
+      "types": "./dist/next-client.d.ts",
+      "import": "./dist/next-client.js"
+    },
+    "./express": {
+      "types": "./dist/express.d.ts",
+      "import": "./dist/express.js"
+    },
+    "./hono": {
+      "types": "./dist/hono.d.ts",
+      "import": "./dist/hono.js"
+    },
+    "./fastify": {
+      "types": "./dist/fastify.d.ts",
+      "import": "./dist/fastify.js"
+    },
+    "./vue": {
+      "types": "./dist/vue.d.ts",
+      "import": "./dist/vue.js"
+    },
+    "./svelte": {
+      "types": "./dist/svelte.d.ts",
+      "import": "./dist/svelte.js"
     }
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && tsc -p test/types/tsconfig.json && node --test test/sdk.test.js test/v010.test.js test/catchup.test.js test/regions.test.js test/discovery.test.js test/v011.test.js test/baseurl-env.test.js test/split.test.js",
+    "test": "npm run build && tsc -p test/types/tsconfig.json && node --test test/sdk.test.js test/v010.test.js test/catchup.test.js test/regions.test.js test/discovery.test.js test/v011.test.js test/baseurl-env.test.js test/split.test.js test/adapter-react.test.js test/adapter-react-ssr.test.js test/adapter-next.test.js test/adapter-servers.test.js test/adapter-ui.test.js test/adapter-structure.test.js",
     "prepublishOnly": "npm test"
   },
   "dependencies": {
     "@noble/post-quantum": "^0.8.0",
     "jose": "^6.1.0"
   },
+  "peerDependencies": {
+    "express": ">=4",
+    "fastify": ">=4",
+    "hono": ">=4",
+    "next": ">=14",
+    "react": ">=18",
+    "vue": ">=3.3"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    },
+    "next": {
+      "optional": true
+    },
+    "vue": {
+      "optional": true
+    },
+    "express": {
+      "optional": true
+    },
+    "hono": {
+      "optional": true
+    },
+    "fastify": {
+      "optional": true
+    }
+  },
   "devDependencies": {
+    "@types/express": "^5.0.6",
     "@types/node": "^22.0.0",
-    "typescript": "^5.9.0"
+    "@types/react": "^19.3.3",
+    "express": "^5.3.0",
+    "fastify": "^5.12.9",
+    "hono": "^4.13.26",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-test-renderer": "^19.3.1",
+    "typescript": "^5.9.0",
+    "vue": "^3.5.47"
   }
 }
