@@ -28,6 +28,43 @@ export class FoxLoginError extends Error {
 }
 
 /**
+ * Stable `FoxLoginError.code` values of the sign-in identifier contract (flexible identifiers),
+ * so programs compare against a constant instead of a string literal.
+ */
+export const ErrorCodes = {
+  /** 403: adding, changing or removing an identifier needs a strong factor (TOTP, passkey, recovery codes); `details.factors`. */
+  strongFactorRequired: "strong_factor_required",
+  /** 410: the link was sent to a value the account no longer has (or the user is gone). Ask for a new one. */
+  linkStale: "link_stale",
+  /** 403: a restricted (requirements) token was used where a full session is needed; `details.requirements`. */
+  requirementsPending: "requirements_pending",
+  /** 409: another account holds the value (also while it is pending or quarantined). */
+  identifierTaken: "identifier_taken",
+  /** 409: email, phone and username are changed with the identifier endpoints, not a profile or user update; `details.field`. */
+  identifierChangeRequired: "identifier_change_required",
+  /** 409: the account's last identifier cannot be removed. */
+  lastIdentifier: "last_identifier",
+  /** 409: the last value of a kind the application requires cannot be removed. */
+  requiredIdentifier: "required_identifier",
+  /** 423: identifier changes are frozen after a dispute until the owner unfreezes the account. */
+  identifiersFrozen: "identifiers_frozen",
+  /** 400: sign-up bodies no longer take `labels`; your backend sets them with the secret key. */
+  labelsNotAllowed: "labels_not_allowed",
+  /** 403: the application does not offer guest accounts. */
+  guestDisabled: "guest_disabled",
+  /** 400: no identifier was given (or none of an enabled kind); `details.identifiers`. */
+  missingIdentifier: "missing_identifier",
+  /** 402: a Pro feature (guests, several values of a kind) on the Free plan. */
+  planLimit: "plan_limit",
+  /** 422: a custom field is deleted only after it has been off for 30 days. */
+  customFieldNotDeletable: "custom_field_not_deletable",
+  invalidPhone: "invalid_phone",
+  invalidUsername: "invalid_username",
+} as const;
+
+export type ErrorCode = (typeof ErrorCodes)[keyof typeof ErrorCodes];
+
+/**
  * The refusals a screen usually has its own text for, with their facts read from the error:
  *
  * - `sign_ups_paused` (403): the application takes no new users right now.
@@ -37,6 +74,11 @@ export class FoxLoginError extends Error {
  *   not pass it; sign in again with it.
  * - `mfa_locked`, `too_many_wrong_codes` (429): too many wrong codes; wait `retryAfter` seconds.
  * - `sms_limit_reached` (429): no more SMS codes today; `retryAfter` seconds to the next day.
+ * - `strong_factor_required` (403): turn on an authenticator app or add a passkey first;
+ *   `factors` lists the ones that count.
+ * - `requirements_pending` (403): the sign-in still owes `requirements`; finish them first.
+ * - `identifiers_frozen` (423): identifier changes are frozen after a dispute.
+ * - `link_stale` (410): the link no longer fits the account; ask for a new one.
  */
 export type FoxRefusal =
   | { code: "sign_ups_paused" }
@@ -44,7 +86,13 @@ export type FoxRefusal =
   | { code: "second_factor_not_passed" }
   | { code: "mfa_locked"; retryAfter: number | null }
   | { code: "too_many_wrong_codes"; retryAfter: number | null }
-  | { code: "sms_limit_reached"; retryAfter: number | null };
+  | { code: "sms_limit_reached"; retryAfter: number | null }
+  | { code: "strong_factor_required"; factors: string[] }
+  | { code: "requirements_pending"; requirements: string[] }
+  | { code: "identifiers_frozen" }
+  | { code: "link_stale" };
+
+const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
 
 /** The `FoxRefusal` a caught value stands for; null for every other error (and non-errors). */
 export function refusalOf(e: unknown): FoxRefusal | null {
@@ -52,7 +100,13 @@ export function refusalOf(e: unknown): FoxRefusal | null {
   switch (e.code) {
     case "sign_ups_paused":
     case "second_factor_not_passed":
+    case "identifiers_frozen":
+    case "link_stale":
       return { code: e.code };
+    case "strong_factor_required":
+      return { code: e.code, factors: strings(e.details.factors) };
+    case "requirements_pending":
+      return { code: e.code, requirements: strings(e.details.requirements) };
     case "reauthentication_required": {
       const max = e.details.max_age_seconds;
       return { code: e.code, maxAgeSeconds: typeof max === "number" ? max : 600, secondFactor: e.details.second_factor === true };

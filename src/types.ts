@@ -1,10 +1,47 @@
 export type Region = "EU" | "TR" | (string & {});
 
+/** The kinds of sign-in identifier: an email address, a phone number (E.164) or a username. */
+export type IdentifierKind = "email" | "phone" | "username";
+
+/**
+ * One sign-in identifier of a user (`user_identifiers`). A user has at least one (a guest has a
+ * generated `guest-…` username). Only `active` values that are verified (or usernames) sign in.
+ */
+export interface Identifier {
+  id: string;
+  kind: IdentifierKind | (string & {});
+  /** As stored: the address, the E.164 number or the username. */
+  value: string;
+  /** Email and phone: proven with a code. Usernames are always `true`. */
+  verified: boolean;
+  verified_at?: string | null;
+  /** The primary value of its kind (the one `User.email` / `phone` / `username` shows). */
+  primary: boolean;
+  /** Who added it: the user, the application owner, a social sign-in, an import or a guest sign-up. */
+  source: "user" | "owner" | "social" | "import" | "guest" | (string & {});
+  /** `pending`: an unverified value given at sign-up, held for 24 hours. `quarantined`: an old value held after a change. */
+  state: "active" | "pending" | "quarantined" | (string & {});
+  created_at?: string;
+}
+
 export interface User {
   id: string;
   region: Region;
-  email: string;
+  /** The primary email address; null when the account has none (phone, username or guest accounts). */
+  email: string | null;
   email_verified: boolean;
+  /** The primary phone number (E.164); null when none. Older servers leave it out. */
+  phone?: string | null;
+  /** Older servers leave it out. */
+  phone_verified?: boolean;
+  /** The primary username; null when none. Older servers leave it out. */
+  username?: string | null;
+  /** Every active and pending identifier, primary first (when the server sends them). */
+  identifiers?: Identifier[];
+  /** Identifier changes are frozen after a dispute (`423 identifiers_frozen`) until the owner unfreezes. */
+  frozen?: boolean;
+  /** Management API: a pending identifier change of the user, as the server summarizes it. */
+  identifier_change?: Record<string, unknown> | null;
   name: string | null;
   country: string;
   status: "active" | "locked";
@@ -87,10 +124,34 @@ export interface SessionClaims {
   mfa?: boolean;
   /** When the second factor was last passed (Unix seconds). Only with `mfa: true`. */
   mfa_time?: number;
-  /** Only when the application turns `token.email_claims` on. */
+  /** Only when the application turns `token.email_claims` on and the user has an email. */
   email?: string;
-  /** Only when the application turns `token.email_claims` on. */
+  /** Only when the application turns `token.email_claims` on and the user has an email. */
   email_verified?: boolean;
+  /** Only with `token.identifier_claims` and a phone: the primary phone (E.164). */
+  phone_number?: string;
+  /** Only with `token.identifier_claims` and a phone. */
+  phone_number_verified?: boolean;
+  /** Only with `token.identifier_claims` and a username: the primary username. */
+  preferred_username?: string;
+  /**
+   * A restricted (requirements) token: the open requirements. `verifyToken` and every server
+   * binding refuse such a token with `403 requirements_pending`; it never counts as signed in.
+   */
+  req?: string[];
+}
+
+/** What a sign-in still needs before a full session (`status: "requirements"`). */
+export type Requirement = "data_required" | "mfa_setup_required" | "verification_required" | (string & {});
+
+/** What the requirement forms need to ask. */
+export interface RequirementsDetails {
+  /** Required profile fields that are empty (`name`, user field keys). */
+  fields: string[];
+  /** Required identifier kinds the account has none of. */
+  identifiers: IdentifierKind[];
+  /** Values to verify with a code (sent already). */
+  verify: { id: string; kind: IdentifierKind; value: string }[];
 }
 
 /** Returned instead of a session when the user has two-factor authentication on. */
@@ -119,7 +180,28 @@ export type MfaFactor = "totp" | "sms" | "email" | "passkey" | (string & {});
 export type SignInResult =
   | { status: "signed_in"; user: User }
   | { status: "mfa_required"; mfaToken: string; factors?: MfaFactor[] }
-  | { status: "mfa_setup_required"; mfaToken: string; factors?: MfaFactor[] };
+  | { status: "mfa_setup_required"; mfaToken: string; factors?: MfaFactor[] }
+  | RequirementsResult;
+
+/**
+ * The credentials were right but the account still owes something (a required field, a
+ * required identifier, a verification). Nobody is signed in: `requirementsToken` (kept by the
+ * client) only works for `getProfile`, `updateProfile`, identifier changes and
+ * `completeRequirements`, which turns it into a session.
+ */
+export interface RequirementsResult {
+  status: "requirements";
+  requirements: Requirement[];
+  details: RequirementsDetails;
+  requirementsToken: string;
+  /** Seconds the requirements token is good for. */
+  expiresIn: number;
+  /** The user, as far as the server sent it. */
+  user?: User;
+}
+
+/** What a sign-up answers: a code was sent to `channel`, or (username only) a sign-in outcome. */
+export type SignUpResult = { status: "verification_sent"; channel?: "email" | "phone" } | SignInResult;
 
 /**
  * A social sign-in whose email address belongs to an existing account that the provider
@@ -227,3 +309,35 @@ export interface StepUpResult {
   amr: string[];
   mfa: boolean;
 }
+
+/** The step of an identifier change. */
+export interface IdentifierChangeStep {
+  /** `old_code`: the code sent to the value being changed; `factor`: TOTP, passkey or recovery code; `new_code`: the code sent to the new value. */
+  step: "old_code" | "factor" | "new_code" | (string & {});
+  done: boolean;
+}
+
+/** An identifier change of the signed-in user (`startIdentifierChange`). */
+export interface IdentifierChange {
+  id: string;
+  action: "add" | "change" | "delete" | (string & {});
+  kind: IdentifierKind | (string & {});
+  steps: IdentifierChangeStep[];
+  /** The strong factors the `factor` step takes: `totp`, `passkey`, `recovery_code`. */
+  factors: string[];
+  expires_at: string;
+}
+
+/** `listIdentifiers`: the identifiers, the strong factors the account has, and the freeze. */
+export interface IdentifierList {
+  identifiers: Identifier[];
+  factors: { totp: boolean; passkey: boolean; recovery_codes: boolean };
+  frozen: boolean;
+}
+
+/**
+ * A strong second factor (an SMS or email code never is one): the authenticator app's code, a
+ * recovery code, or a passkey answer (`passkeyToken` from `passkeyOptionsForChange` plus the
+ * browser's `credential.toJSON()`).
+ */
+export type StrongFactor = { totp: string } | { recoveryCode: string } | { passkeyToken: string; credential: Record<string, unknown> };

@@ -2,6 +2,64 @@
 
 ## Unreleased
 
+### Breaking changes (flexible sign-in identifiers)
+
+- **`User.email` is `string | null`.** An account may sign in with a phone number or a username
+  only (or be a guest). New on `User`: `phone`, `phone_verified`, `username`, `identifiers`
+  (`{id, kind, value, verified, verified_at, primary, source, state}`), `frozen`,
+  `identifier_change` (Management API).
+- **`SignInResult` has a new case, `status: "requirements"`** (`requirements`, `details: {fields,
+  identifiers, verify}`, `requirementsToken`, `expiresIn`): code that switches over the statuses
+  must handle it. Such a sign-in is never stored as a session; `completeRequirements()` turns it
+  into one. A second step (`verifyMfa`, …) or a refresh that answers with a restricted pair throws
+  `403 requirements_pending` and keeps the requirements at `fox.requirements` (a refresh signs out).
+- **`verifyToken` and every server binding** (Express, Hono, Fastify, Next.js) refuse a token with a
+  non-empty `req` claim with `403 requirements_pending`.
+- **`signUp` returns `SignUpResult`**: `{status: "verification_sent", channel}` or, for a
+  username-only sign-up, a sign-in outcome. Its input takes `email?`, `phone?`, `username?`,
+  `password?` (at least one identifier; `missing_identifier` otherwise) and no `labels` (the server
+  answers `400 labels_not_allowed`; set labels from your backend with `admin.users.setLabels`).
+  A bad top-level `phone` is `invalid_phone` (`profile.phone` stays `invalid_field`).
+- **`completeSignUp`**: `password` is optional; a username-only sign-up sends `{username, country}`
+  without a code.
+- **`admin.users.create`**: `email` is optional (`email`, `phone` or `username`, at least one).
+- `FieldRule.mode` may be `on` (= `optional`); `refusalOf` returns four more codes
+  (`strong_factor_required`, `requirements_pending`, `identifiers_frozen`, `link_stale`), so an
+  exhaustive switch over `FoxRefusal["code"]` must handle them.
+- `GET /v1/client/app` no longer sends `label_groups` (this SDK never typed it); end users do not pick labels.
+
+### Added
+
+- One sign-in box: `signIn({identifier})`, `sendSignInCode({identifier})`,
+  `verifySignInCode({identifier, code})`, `startPasswordReset({identifier})`,
+  `confirmPasswordReset({identifier, code, password})`, `locate({identifier})`, a public
+  `hostForIdentifier(typed)`, and `identifierKind(typed, defaultCallingCode)` (the server's rule).
+- `signUp` / `verifySignUp` / `startSignUp` / `checkSignUpCode` / `completeSignUp` with `phone` or
+  `identifier`; `signUpAsGuest({country})` (`403 guest_disabled`).
+- Requirements: `completeRequirements()`, `fox.requirements`, `cancelRequirements()`;
+  `getProfile` / `updateProfile` and the identifier calls work with the requirements token.
+- `foxlogin/frontend/identifiers` (and `FoxLogin` methods): `listIdentifiers`,
+  `startIdentifierChange`, `submitOldCode`, `passkeyOptionsForChange`, `submitFactor`,
+  `confirmIdentifierChange`, `resendIdentifierChangeCode`, `cancelIdentifierChange`,
+  `makeIdentifierPrimary`, `disputeIdentifierChange`, `restoreIdentifierDispute`;
+  `verifyIdentifierChangeWithPasskey` in `foxlogin/frontend/passkeys`.
+- `AppConfig.identifiers` (`email`, `phone`, `username` modes, `guest`, `default_calling_code`);
+  custom fields carry `off_since`.
+- `SessionClaims`: `phone_number`, `phone_number_verified`, `preferred_username`, `req`.
+- Management API: `users.list` (with `emailVerified` / `phoneVerified` filters), `users.update`,
+  `users.setLabels` (`PUT …/labels`), `users.identifiers.{list,add,update,delete}`,
+  `users.unfreeze`, `links.verify(token, {expectEmail, expectUserId})` (`410 link_stale`);
+  `202 {status: "approval_requested", request}` is typed.
+- `ErrorCodes` constants: `strong_factor_required`, `link_stale`, `requirements_pending`,
+  `identifier_taken`, `identifier_change_required`, `last_identifier`, `required_identifier`,
+  `identifiers_frozen`, `labels_not_allowed`, `guest_disabled`, `missing_identifier`, `plan_limit`,
+  `custom_field_not_deletable`, `invalid_phone`, `invalid_username`.
+- Built-in operations for the new endpoints (`client.identifiers.*`, `client.requirements.complete`,
+  `client.sign_up.guest`, `client.sign_in.code[.verify]`, `users.identifiers.*`, `users.unfreeze`,
+  `users.labels.set`, `users.list`, `users.update`, `links.verify`); see SDK-SPEC.md.
+
+### Earlier in this release
+
 - **Email codes as a second factor** (application setting `mfa.email`): `setupEmailMfa`,
   `enableEmailMfa` (also with `mfaToken` during `mfa_setup_required`), `sendMfaEmailCode` for
   the sign-in step, `sendEmailMfaCode`, `removeEmailMfa`; `verifyMfa` and `stepUp` take

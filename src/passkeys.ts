@@ -1,7 +1,8 @@
 // Passkeys (WebAuthn): sign in, second step and management. Import only when the application uses passkeys.
 import type { FoxLoginFrontend } from "./client.js";
 import { FoxLoginError } from "./errors.js";
-import type { User, Session, SignInResult, Passkey, PasskeyChallenge } from "./types.js";
+import { passkeyOptionsForChange, submitFactor } from "./identifiers.js";
+import type { User, Session, SignInResult, Passkey, PasskeyChallenge, IdentifierChange } from "./types.js";
 
 function unsupportedPasskeys(): FoxLoginError {
   return new FoxLoginError({ status: 0, code: "passkeys_unsupported", message: "This browser does not support passkeys (WebAuthn).", retryable: false });
@@ -103,4 +104,14 @@ export async function finishPasskeyMfa(fox: FoxLoginFrontend, input: { mfaToken:
 export async function verifyMfaWithPasskey(fox: FoxLoginFrontend, input: { mfaToken: string }): Promise<User> {
   const c = await startPasskeyMfa(fox, input);
   return finishPasskeyMfa(fox, { mfaToken: input.mfaToken, passkeyToken: c.passkeyToken, credential: await webauthn("get", c.options) });
+}
+
+/**
+ * Browser: the `factor` step of an identifier change with a passkey (shows the browser's
+ * passkey prompt). Same as `passkeyOptionsForChange` + `submitFactor` from
+ * `foxlogin/frontend/identifiers`.
+ */
+export async function verifyIdentifierChangeWithPasskey(fox: FoxLoginFrontend, changeId: string): Promise<IdentifierChange> {
+  const c = await passkeyOptionsForChange(fox, changeId);
+  return submitFactor(fox, changeId, { passkeyToken: c.passkeyToken, credential: await webauthn("get", c.options) });
 }

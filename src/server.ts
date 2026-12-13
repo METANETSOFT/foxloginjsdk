@@ -2,10 +2,11 @@ import { importJWK, jwtVerify, type JWTVerifyGetKey } from "jose";
 import { ml_dsa44 } from "@noble/post-quantum/ml-dsa.js";
 import { DEFAULT_DISCOVERY_BASE, DEFAULT_JWKS_URI, Discovery, envBaseUrl, HostPolicy, fillPath, operationOf, type DiscoveryDocument, type RequestOptions } from "./discovery.js";
 import { FoxLoginError, request } from "./errors.js";
-import type { Labels, Passkey, Provider, SessionClaims, SocialProvider, User, UserInvitation } from "./types.js";
+import type { Identifier, IdentifierKind, Labels, Passkey, Provider, SessionClaims, SocialProvider, User, UserInvitation } from "./types.js";
 
-export { FoxLoginError } from "./errors.js";
-export type { SessionClaims, User, Region, Passkey, Provider, SocialProvider, UserInvitation, Labels } from "./types.js";
+export { FoxLoginError, ErrorCodes } from "./errors.js";
+export type { ErrorCode } from "./errors.js";
+export type { SessionClaims, User, Region, Passkey, Provider, SocialProvider, UserInvitation, Labels, Identifier, IdentifierKind } from "./types.js";
 export type { DiscoveryDocument, DiscoveryOperation, DiscoveryRegion, RequestOptions, ServerKind } from "./discovery.js";
 
 /** The built-in issuer; the discovery document's `issuer` is used when it can be read. */
@@ -201,7 +202,8 @@ function checkClaims(p: Record<string, unknown>, issuer: string): void {
  * algorithm that key was published with: EdDSA (Ed25519), or ML-DSA-44 (FIPS 204, RFC 9964)
  * for applications whose `token_alg` says so. A token cannot choose its own algorithm;
  * `none`, HS256, RS256 and everything else is refused. Then issuer, expiry (60 s leeway) and
- * optionally the application are checked.
+ * optionally the application are checked. A restricted token of a sign-in that still has
+ * requirements (a non-empty `req` claim) is refused with `403 requirements_pending`.
  */
 export async function verifyToken(token: string, opts: VerifyOptions = {}): Promise<SessionClaims> {
   try {
@@ -240,6 +242,11 @@ export async function verifyToken(token: string, opts: VerifyOptions = {}): Prom
     }
     checkClaims(payload, trust.issuer);
     const claims = payload as unknown as SessionClaims;
+    // A restricted (requirements) token never counts as signed in.
+    if (Array.isArray(claims.req) ? claims.req.length > 0 : claims.req !== undefined && claims.req !== null) {
+      const req = Array.isArray(claims.req) ? claims.req.filter((x): x is string => typeof x === "string") : [];
+      throw new FoxLoginError({ status: 403, code: "requirements_pending", message: "This sign-in still has requirements to meet; the token only works for meeting them.", details: { requirements: req } });
+    }
     if (opts.applicationId && claims.app !== opts.applicationId) {
       throw new FoxLoginError({ status: 401, code: "wrong_application", message: "The token belongs to another application." });
     }
@@ -327,6 +334,63 @@ export interface InvitationInput {
   /** 1-30, default 7. */
   expiresInDays?: number;
   inviterName?: string;
+}
+
+/** Input of `users.create`: at least one of `email`, `phone` (E.164) and `username`. */
+export interface CreateUserInput {
+  email?: string;
+  phone?: string;
+  username?: string;
+  /** ISO 3166-1 alpha-2. Decides the region that stores the user. */
+  country: string;
+  name?: string;
+  labels?: Labels;
+  password?: string;
+  /** You proved the address yourself. */
+  emailVerified?: boolean;
+  /** You proved the phone number yourself. */
+  phoneVerified?: boolean;
+  /** Values of the application's user fields. */
+  profile?: Record<string, unknown>;
+}
+
+/** Filters of `users.list` (all optional; ANDed). */
+export interface ListUsersQuery {
+  /** Part of an email or name, or a full user ID. */
+  q?: string;
+  email?: string;
+  status?: "active" | "locked" | "banned";
+  /** `key:value`; several mean every one. */
+  label?: string | string[];
+  region?: string;
+  country?: string;
+  mfa?: "enabled" | "disabled";
+  /** `false`: users whose email is not verified. */
+  emailVerified?: boolean;
+  /** `false`: users whose phone is not verified. */
+  phoneVerified?: boolean;
+  activeSince?: string;
+  createdSince?: string;
+  sort?: "created_at" | "-created_at" | "last_sign_in_at" | "-last_sign_in_at" | "name" | "-name";
+  count?: boolean;
+  limit?: number;
+  cursor?: string;
+}
+
+/** A Support-role change waiting for an owner or admin (`202 approval_requested`). */
+export interface ApprovalRequested {
+  status: "approval_requested";
+  request: { id: string; [k: string]: unknown };
+}
+
+/** What an owner identifier call answers: the user's identifiers now, or an approval request. */
+export type OwnerIdentifierResult = { user?: User; identifiers?: Identifier[]; identifier?: Identifier; [k: string]: unknown } | ApprovalRequested;
+
+/** `links.verify`: the link is good and still belongs to `user_id`'s `identifier`. */
+export interface LinkVerification {
+  valid: true;
+  user_id: string;
+  identifier: { kind: IdentifierKind; value: string; id?: string; [k: string]: unknown };
 }
 
 /** Credentials of the application's own client at a provider. */
@@ -467,19 +531,100 @@ export class FoxLoginAdmin {
     claimLink: () => this.call<{ claim_url: string }>("organization.claim_link", {}),
   };
 
+  /**
+   * Signed links (magic links, password reset and verification links, invitations, dispute
+   * links) are bound to the user and the identifier they were sent to.
+   */
+  readonly links = {
+    /**
+     * Checks a link token on your backend: `{valid: true, user_id, identifier}` while it still
+     * belongs to that user and value; `410 link_stale` once the value changed or the user is
+     * gone. `expectEmail` / `expectUserId` must match too (else `link_stale`).
+     */
+    verify: (token: string, opts: { expectEmail?: string; expectUserId?: string } = {}) =>
+      this.call<LinkVerification>("links.verify", {}, {
+        token,
+        ...(opts.expectEmail !== undefined ? { expect_email: opts.expectEmail } : {}),
+        ...(opts.expectUserId !== undefined ? { expect_user_id: opts.expectUserId } : {}),
+      }),
+  };
+
   readonly users = {
-    create: (
-      appId: string,
-      input: { email: string; country: string; name?: string; labels?: Labels; password?: string; emailVerified?: boolean },
-    ) =>
-      this.call<User>("users.create", { app_id: appId }, {
-        email: input.email,
+    /**
+     * Creates a user with at least one identifier (`email`, `phone` in E.164, `username`) of
+     * the kinds the application uses. Values start unverified unless you vouch for them
+     * (`emailVerified`, `phoneVerified`). `409 email_exists` / `identifier_taken` with the
+     * holder in `details.user_id`.
+     */
+    create: async (appId: string, input: CreateUserInput): Promise<User> => {
+      if (![input.email, input.phone, input.username, input.profile?.phone, input.profile?.username].some((v) => typeof v === "string" && v.trim())) {
+        throw new FoxLoginError({ status: 0, code: "missing_identifier", message: "Give the user an email, a phone number or a username.", details: { field: "identifier" } });
+      }
+      return this.call<User>("users.create", { app_id: appId }, {
+        ...(input.email !== undefined ? { email: input.email } : {}),
+        ...(input.phone !== undefined ? { phone: input.phone } : {}),
+        ...(input.username !== undefined ? { username: input.username } : {}),
         country: input.country,
         name: input.name,
         labels: input.labels ?? {},
         password: input.password,
         email_verified: input.emailVerified ?? false,
+        ...(input.phoneVerified !== undefined ? { phone_verified: input.phoneVerified } : {}),
+        ...(input.profile !== undefined ? { profile: input.profile } : {}),
+      });
+    },
+    /**
+     * Users of every region, newest first, with filters. `emailVerified: false` /
+     * `phoneVerified: false` find users who still have to verify.
+     */
+    list: (appId: string, query: ListUsersQuery = {}) =>
+      this.call<{ data: User[]; next_cursor: string | null; partial: boolean; regions_unavailable: string[]; total?: number }>("users.list", { app_id: appId }, undefined, {
+        q: query.q,
+        email: query.email,
+        status: query.status,
+        label: query.label,
+        region: query.region,
+        country: query.country,
+        mfa: query.mfa,
+        email_verified: query.emailVerified,
+        phone_verified: query.phoneVerified,
+        active_since: query.activeSince,
+        created_since: query.createdSince,
+        sort: query.sort,
+        count: query.count,
+        limit: query.limit,
+        cursor: query.cursor,
       }),
+    /**
+     * Changes the name or profile values. Sign-in identifiers (email, phone, username) are not
+     * changed here any more: `409 identifier_change_required`; use `users.identifiers`.
+     */
+    update: (appId: string, userId: string, input: { name?: string | null; profile?: Record<string, unknown> }) =>
+      this.call<User>("users.update", { app_id: appId, user_id: userId }, input),
+    /**
+     * Replaces all of the user's labels (`{}` removes them). Users cannot pick labels at
+     * sign-up: let them choose in your app and set the choice here with the secret key.
+     */
+    setLabels: (appId: string, userId: string, labels: Labels) =>
+      this.call<Labels>("users.labels.set", { app_id: appId, user_id: userId }, labels),
+    /** Lifts the freeze a dispute put on the user's identifier changes. */
+    unfreeze: (appId: string, userId: string) =>
+      this.call<User | ApprovalRequested>("users.unfreeze", { app_id: appId, user_id: userId }),
+    /**
+     * The user's sign-in identifiers as the owner manages them. Owner-set values start
+     * unverified (`source: "owner"`), the user's channels are notified, and a dashboard
+     * Support member's call becomes `202 {status: "approval_requested", request}`.
+     */
+    identifiers: {
+      list: (appId: string, userId: string) =>
+        this.call<{ identifiers: Identifier[]; frozen?: boolean; [k: string]: unknown }>("users.identifiers.list", { app_id: appId, user_id: userId }),
+      add: (appId: string, userId: string, input: { kind: IdentifierKind; value: string; primary?: boolean }) =>
+        this.call<OwnerIdentifierResult>("users.identifiers.create", { app_id: appId, user_id: userId }, input),
+      update: (appId: string, userId: string, identifierId: string, input: { value?: string; primary?: boolean }) =>
+        this.call<OwnerIdentifierResult>("users.identifiers.update", { app_id: appId, user_id: userId, identifier_id: identifierId }, input),
+      delete: (appId: string, userId: string, identifierId: string) =>
+        this.call<OwnerIdentifierResult | undefined>("users.identifiers.delete", { app_id: appId, user_id: userId, identifier_id: identifierId }),
+    },
     get: (appId: string, userId: string) =>
       this.call<User>("users.get", { app_id: appId, user_id: userId }),
     /**

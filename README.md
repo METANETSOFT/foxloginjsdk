@@ -25,11 +25,12 @@ only the ones the application uses; a bundler leaves the others out (`sideEffect
 |---|---|
 | `foxlogin/frontend/social` | `signInWithGoogle`, `signInWithProvider` (Microsoft, GitHub, Apple), `handleRedirect`, `completeGoogleSignUp`, `sendLinkCode`, `linkAccount` |
 | `foxlogin/frontend/magic-link` | `sendMagicLink`, `handleMagicLinkRedirect`, `signInWithMagicLink`, `signInWithMagicLinkCode` |
-| `foxlogin/frontend/passkeys` | `signInWithPasskey`, `registerPasskey`, `listPasskeys`, `renamePasskey`, `deletePasskey`, `verifyMfaWithPasskey` |
+| `foxlogin/frontend/passkeys` | `signInWithPasskey`, `registerPasskey`, `listPasskeys`, `renamePasskey`, `deletePasskey`, `verifyMfaWithPasskey`, `verifyIdentifierChangeWithPasskey` |
 | `foxlogin/frontend/mfa` | `setupTotp`, `enableTotp`, `disableTotp`, `setupSmsMfa`, `enableSmsMfa`, `sendMfaSmsCode`, `removeSmsMfa`, `setupEmailMfa`, `enableEmailMfa`, `sendMfaEmailCode`, `sendEmailMfaCode`, `removeEmailMfa`, `stepUp`, `sendStepUpSmsCode` |
 | `foxlogin/frontend/sms` | `sendSmsCode`, `signInWithSms` |
 | `foxlogin/frontend/hosted` | `signInWithHostedPage`, `handleHostedRedirect`, `hostedSignOutUrl`, … |
 | `foxlogin/frontend/invitations` | `lookupInvitation`, `acceptInvitation` |
+| `foxlogin/frontend/identifiers` | `listIdentifiers`, `startIdentifierChange`, `submitOldCode`, `submitFactor`, `confirmIdentifierChange`, `resendIdentifierChangeCode`, `cancelIdentifierChange`, `makeIdentifierPrimary`, `disputeIdentifierChange`, `restoreIdentifierDispute` |
 
 ```ts
 // Browser
@@ -65,12 +66,15 @@ import { FoxLogin } from "foxlogin";
 // The region comes from the key: pk_live_tr_… talks to tr.auth.foxlogin.app.
 const fox = new FoxLogin({ publishableKey: "pk_live_tr_…" });
 
-await fox.signUp({ email, password, country: "TR", name }); // always { status: "verification_sent" }
+await fox.signUp({ email, password, country: "TR", name }); // { status: "verification_sent", channel: "email" }
 await fox.verifySignUp({ email, code });                   // 6-digit code from the email
 
 const r = await fox.signIn({ email, password });
 if (r.status === "mfa_required") {
   await fox.verifyMfa({ mfaToken: r.mfaToken, code: totpCodeFromUser });
+} else if (r.status === "requirements") {
+  // Not signed in yet: show r.details (missing fields / identifiers / values to verify), then
+  await fox.completeRequirements(); // see "Sign-in requirements" below
 }
 fox.onChange((s) => console.log(s.status));
 
@@ -93,21 +97,90 @@ every call after sign-in (refresh, sign-out, profile, password, sessions, 2FA, s
 passkeys, SMS) to the region the account lives in. Your code is the same for every user. For
 your own calls to the end-user API, `await fox.accountHost()` is that region's host.
 
-### Sign in with a username
+### Sign in with an email, a phone number or a username
 
-When the application lets users sign in with their username (`sign_in.username`, see
-`getAppConfig()`), pass what the user typed as `identifier`: an email address or a username.
+An application decides which sign-in identifiers it takes: an email address, a phone number
+(E.164), a username, or several (`getAppConfig().identifiers`: `email`, `phone`, `username`
+each `off`, `optional` or `required`, plus `guest` and `default_calling_code`). An account may
+have no email at all, so `user.email` can be `null`; `user.phone`, `user.username` and
+`user.identifiers` (each with `kind`, `value`, `verified`, `primary`, `source`, `state`) say what
+it has.
+
+One sign-in box takes any of them: pass what the user typed as `identifier`.
 
 ```ts
 const cfg = await fox.getAppConfig();
-const label = cfg.sign_in.username ? "Email or username" : "Email";
 const r = await fox.signIn({ identifier: typed, password }); // signIn({ email, password }) works as before
 ```
 
-The SDK finds the region of an address (it has an `@`) or, with `sign_in.username` on, of the
-username, and signs in there. A wrong or unknown username answers like a wrong password
-(`401 invalid_credentials`). `await fox.locate({ username })` (or `{ email }`, `{ phone }`)
-returns `{ region, host }` for your own calls.
+The SDK reads the box the way the server does (`identifierKind(typed, defaultCallingCode)`:
+with `@` an email, `+…` a phone, a national number a phone when the application sets a
+`default_calling_code`, else a username), finds that user's region and signs in there. A wrong
+or unknown value answers like a wrong password (`401 invalid_credentials`).
+`await fox.locate({ identifier })` (or `{ email }`, `{ phone }`, `{ username }`) and
+`await fox.hostForIdentifier(typed)` return the region / host for your own calls.
+
+```ts
+// Sign up with a phone (a code goes by SMS), a username (signed in at once) or as a guest.
+await fox.signUp({ phone: "+905321234567", password, country: "TR" }); // { status: "verification_sent", channel: "phone" }
+await fox.verifySignUp({ phone: "+905321234567", code });
+const r2 = await fox.signUp({ username: "ece", password, country: "TR" }); // a sign-in result
+await fox.signUpAsGuest({ country: "TR" }); // `guest-…` username; needs identifiers.guest (else 403 guest_disabled)
+
+// Codes and password reset by identifier: an email gets an email, a phone an SMS.
+await fox.sendSignInCode({ identifier: typed });
+await fox.verifySignInCode({ identifier: typed, code });
+await fox.startPasswordReset({ identifier: typed });
+await fox.confirmPasswordReset({ identifier: typed, code, password });
+```
+
+### Sign-in requirements
+
+A right password does not always mean a full session. When the account still owes something
+the application requires — a required field is empty (`data_required`), a required email or
+phone is missing or not verified (`verification_required`) — the answer is
+`{ status: "requirements", requirements, details: { fields, identifiers, verify }, requirementsToken, expiresIn }`.
+Nobody is signed in: `fox.user` stays `null`, `getToken()` returns `null`, and nothing is stored.
+The requirements token (kept in memory, also at `fox.requirements`) works only for
+`getProfile`, `updateProfile`, the identifier calls below and `completeRequirements`:
+
+```ts
+if (r.status === "requirements") {
+  if (r.details.fields.length) await fox.updateProfile({ name, profile: { … } });
+  for (const v of r.details.verify) { /* the code was sent to v.value: verify it with the identifier calls */ }
+  const done = await fox.completeRequirements(); // signed_in, or requirements again with what is left
+}
+```
+
+On your server such a token is never a signed-in user: `verifyToken` and every binding
+(`requireAuth` of Express, Hono, Fastify, Next.js) refuse a token with a non-empty `req` claim
+with `403 requirements_pending`.
+
+### The user's emails, phones and usernames
+
+`foxlogin/frontend/identifiers` (or the same methods on `FoxLogin`) adds, changes and deletes
+identifiers. Every add / change / delete needs a strong factor on the account — an
+authenticator app, a passkey or recovery codes; SMS and email codes never count — else
+`403 strong_factor_required` (`refusalOf(e).factors`). Only the first email or phone of an
+account that has none (a guest, a sign-in waiting for its requirements) needs just the code
+sent to it.
+
+```ts
+const { identifiers, factors, frozen } = await fox.listIdentifiers();
+const c = await fox.startIdentifierChange({ action: "change", kind: "email", identifierId: identifiers[0].id, value: "new@anka.com" });
+// c.steps: old_code (sent to the old value now), factor, new_code (sent once the others are done)
+await fox.submitOldCode(c.id, codeFromOldAddress);
+await fox.submitFactor(c.id, { totp: "123456" });           // or { recoveryCode }, or verifyIdentifierChangeWithPasskey(c.id)
+await fox.confirmIdentifierChange(c.id, { code: codeFromNewAddress }); // { user, identifiers }
+await fox.makeIdentifierPrimary(identifierId);
+```
+
+After a change the old value is held for a while (7 days for email and phone, 30 for a
+username), codes and links sent to it stop working, and it gets a notice with a dispute link:
+`disputeIdentifierChange({ token })` freezes the account's identifier changes (`423
+identifiers_frozen`) and `restoreIdentifierDispute(disputeId, { totp })` puts the old value back.
+Profile updates can no longer change an email, phone or username:
+`409 identifier_change_required`.
 
 ### Check input before sending
 
@@ -240,9 +313,10 @@ yourself and call `exchangeHostedCode({ code, codeVerifier, redirectUri, region 
 ### Sign-up in steps
 
 ```ts
-await fox.startSignUp({ email, country: "TR" });          // emails a code; no account yet
+await fox.startSignUp({ email, country: "TR" });          // emails a code (or { phone }: an SMS); no account yet
 await fox.checkSignUpCode({ email, code });                // optional: confirm before the password
 await fox.completeSignUp({ email, code, password, name }); // creates the account, signed in
+await fox.completeSignUp({ username: "ece", password, country: "TR" }); // username only: no code
 ```
 
 ### Invitations
@@ -338,10 +412,13 @@ await fox.stepUp({ code, factor: "email" });
 ### Sign-up fields
 
 ```ts
-const app = await fox.getAppConfig();     // sign-in methods and user fields of the application
-// app.user_fields.fields.username.mode === "required" → show a required username input
-await fox.signUp({ email, password, country: "TR", name, profile: { username: "ayse", plan: "pro" } });
+const app = await fox.getAppConfig();     // sign-in methods, identifiers and user fields of the application
+// app.identifiers.username === "required" → show a required username input (email is a field too:
+// app.user_fields.fields.email.mode); a mode "on" from older settings means "optional"
+await fox.signUp({ email, username: "ayse", password, country: "TR", name, profile: { plan: "pro" } });
 ```
+
+Sign-up takes no labels any more (`400 labels_not_allowed`): see "Let users choose a label".
 
 ### Users edit their profile
 
@@ -380,6 +457,7 @@ const claims = await verifyToken(bearerToken, { applicationId: "app_…" });
 // A secret key (sk_live_…) belongs to one application. Copy it from the application's API keys tab.
 const fox = new FoxLoginAdmin({ secretKey: process.env.FOXLOGIN_SECRET_KEY! });
 const u = await fox.users.create("app_…", { email: "mehmet@anka.com.tr", country: "TR" });
+await fox.users.create("app_…", { phone: "+905321234567", phoneVerified: true, country: "TR" }); // email, phone or username: at least one
 ```
 
 A secret key works only inside its own application, within the role you gave it (Full access,
@@ -399,8 +477,11 @@ It picks the public key by the token's `kid`, refuses a token whose `alg` is not
 algorithm, caches the keys for an hour and fetches them again when it sees a new key id.
 
 The claims also say how the user authenticated: `amr` (for example `["pwd", "totp", "mfa"]`),
-`auth_time`, `mfa`, `mfa_time`, and `email` / `email_verified` when the application puts them
-in the token. Before a sensitive action:
+`auth_time`, `mfa`, `mfa_time`, `email` / `email_verified` when the application puts them in the
+token (and the user has an email), and `phone_number`, `phone_number_verified`,
+`preferred_username` with the application's `token.identifier_claims`. A token with a non-empty
+`req` claim (a sign-in that still owes requirements) is refused with `403 requirements_pending`.
+Before a sensitive action:
 
 ```ts
 import { requireFreshAuth } from "foxlogin/server";
@@ -421,7 +502,43 @@ await fox.providers.update("app_…", "github", { enabled: true, credentials: { 
 await fox.users.deletePasskey("app_…", "usr_…", "psk_…");
 await fox.applications.update("app_…", { sign_in: { username: true } }); // needs the username user field on
 await org.applications.create({ name: "Kuantum", region: "EU", tokenAlg: "ML-DSA-44" }); // EdDSA by default
+await fox.users.list("app_…", { emailVerified: false });     // also phoneVerified: false
+await fox.users.update("app_…", "usr_…", { name: "Ece" });   // email / phone / username here: 409 identifier_change_required
+await fox.users.identifiers.add("app_…", "usr_…", { kind: "phone", value: "+905321234567" }); // unverified, the user is notified
+await fox.users.identifiers.update("app_…", "usr_…", "idn_…", { primary: true });
+await fox.users.identifiers.delete("app_…", "usr_…", "idn_…"); // 409 last_identifier / required_identifier
+await fox.users.unfreeze("app_…", "usr_…");                     // after a dispute
+// A dashboard Support member's call answers 202 { status: "approval_requested", request } for an owner to approve.
+
+// Links (magic, reset, verification, invitation, dispute) are bound to the user and value they were sent to:
+const link = await fox.links.verify(token, { expectEmail: "a@b.com", expectUserId: "usr_…" }); // { valid, user_id, identifier }
+// 410 link_stale once the address changed or the user is gone
 ```
+
+### Let users choose a label
+
+Users can no longer pick labels at sign-up (sign-up bodies with `labels` are refused with
+`400 labels_not_allowed`, and `getAppConfig()` has no `label_groups`). Labels are yours to set,
+with the secret key, on your server. When users should choose one (a plan, a store, a role),
+show the choices in your app and send the choice to your backend:
+
+```ts
+// Your app (the user is signed in): send the choice with the access token.
+await fetch("/api/choose-store", { method: "POST", headers: { authorization: `Bearer ${await fox.getToken()}` }, body: JSON.stringify({ store: "kadikoy" }) });
+
+// Your backend: check the token, check the choice, set the label.
+app.post("/api/choose-store", requireAuth(), async (req, res) => {
+  const store = req.body.store;
+  if (!["kadikoy", "besiktas"].includes(store)) return res.status(400).end();
+  const { labels } = await admin.users.get(APP_ID, req.foxUser!.sub);
+  await admin.users.setLabels(APP_ID, req.foxUser!.sub, { ...labels, store }); // replaces all labels
+  res.status(204).end();
+});
+```
+
+`setLabels` replaces all of the user's labels (`{}` removes them), so the others are read
+first and kept. The token carries the new labels from the user's next
+token refresh.
 
 `verifyToken` is the way to check tokens: it runs locally and is fast. For a platform that
 cannot check an algorithm itself, Fox Login can check a token for you (scope `users:read`):
@@ -674,12 +791,21 @@ try {
     case "mfa_locked":                // r.retryAfter seconds
     case "too_many_wrong_codes":      // r.retryAfter seconds
     case "sms_limit_reached":         // r.retryAfter seconds (to the next day)
+    case "strong_factor_required":    // r.factors: turn on an authenticator app or add a passkey first
+    case "requirements_pending":      // r.requirements: finish them (completeRequirements)
+    case "identifiers_frozen":        // identifier changes frozen after a dispute
+    case "link_stale":                // ask for a new link
       break;
     default:
       throw e;
   }
 }
 ```
+
+The identifier codes are constants in `ErrorCodes` (`ErrorCodes.strongFactorRequired`,
+`linkStale`, `requirementsPending`, `identifierTaken`, `identifierChangeRequired`,
+`lastIdentifier`, `requiredIdentifier`, `identifiersFrozen`, `labelsNotAllowed`, `guestDisabled`,
+`missingIdentifier`, `planLimit`, `customFieldNotDeletable`, `invalidPhone`, `invalidUsername`).
 
 ## Other languages
 

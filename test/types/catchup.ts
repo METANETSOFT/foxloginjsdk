@@ -7,6 +7,7 @@ export async function magic(fox: FoxLogin): Promise<string> {
   const r: MagicLinkResult = await fox.signInWithMagicLink({ token: "fxm_1", region: "tr" });
   if (r.status === "link_other_browser") return "enter the code";
   if (r.status === "signed_in") return r.user.id;
+  if (r.status === "requirements") return r.requirementsToken;
   return r.mfaToken;
 }
 
@@ -26,6 +27,8 @@ export async function back(fox: FoxLogin): Promise<string | null> {
       return r.ticket;
     case "signed_in":
       return r.user.email;
+    case "requirements":
+      return r.requirements.join(",");
     default:
       return r.mfaToken;
   }
@@ -57,6 +60,12 @@ export function wait(e: unknown): number | null {
       return r.retryAfter;
     case "sign_ups_paused":
     case "second_factor_not_passed":
+    case "identifiers_frozen":
+    case "link_stale":
       return null;
+    case "strong_factor_required":
+      return r.factors.length;
+    case "requirements_pending":
+      return r.requirements.length;
   }
 }

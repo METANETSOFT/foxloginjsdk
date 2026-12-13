@@ -270,6 +270,136 @@ them. JS: `foxlogin/react`, `foxlogin/next` + `foxlogin/next/client`, `foxlogin/
 - Server bindings work wherever `verifyToken` works; for JS that includes Edge runtimes (Web
   Crypto only, no Node APIs).
 
+## Since SDK contract 0.12: flexible sign-in identifiers
+
+A user signs in with an email, a phone number (E.164) or a username; an account may have no
+email. Source of truth: the server design `flexible-identifier-progress.md` ("Client API
+contract", "Requirements status", "Token claims", "Owner/admin management", "Labels", "Owner
+decisions 2026-12-13"). **Breaking** where marked. Names below are the JavaScript ones; other
+SDKs use the same names in their own case style (`set_labels`, `SetLabels`, …) and the same
+operation names (discovery `operations` keys), so every SDK sends the same request.
+
+### Models
+
+- **User** (breaking): `email` is nullable. New: `phone` (nullable, E.164), `phone_verified`
+  (bool), `username` (nullable), `identifiers` (list, when sent), `frozen` (bool, when sent), and
+  on the Management API `identifier_change` (a pending change summary, an opaque object).
+  `email_verified` stays. SDKs parse a user without `phone` / `username` / `identifiers` (older
+  servers) without failing.
+- **Identifier**: `{id, kind: "email"|"phone"|"username", value, verified (bool), verified_at
+  (RFC 3339 or null), primary (bool), source: "user"|"owner"|"social"|"import"|"guest",
+  state: "active"|"pending"|"quarantined", created_at?}`. Unknown `kind` / `source` / `state`
+  values pass through as strings.
+- **Claims**: `email` / `email_verified` are absent when the user has no email. New, optional:
+  `phone_number`, `phone_number_verified`, `preferred_username` (application setting
+  `token.identifier_claims`), and `req` (list of strings): a restricted requirements token.
+- **App info** (`GET /v1/client/app`): `label_groups` is gone. New `identifiers` =
+  `{email, phone, username: "off"|"optional"|"required", guest: bool, default_calling_code:
+  string|null}` and `sign_in.sms`. User field modes are `off|optional|required`; `on` is read as
+  `optional`. `email` is a key of `user_fields.fields`. A custom field may carry `off_since`
+  (RFC 3339 or null).
+- **Sign-in outcome** (breaking: a new case): besides `signed_in`, `mfa_required`,
+  `mfa_setup_required`, a sign-in may answer `status: "requirements"`. On the wire it is a token
+  pair plus `{status: "requirements", requirements: [...], details: {fields: [...],
+  identifiers: [...], verify: [{id, kind, value}]}, requirements_token, expires_in, user?}`.
+  `requirements` values: `data_required`, `verification_required`, `mfa_setup_required` (a pure
+  "set up 2FA" keeps the old `mfa_setup_required` answer). SDK result:
+  `{status: "requirements", requirements, details, requirementsToken, expiresIn, user?}`.
+
+### Requirements rule (all SDKs)
+
+- A `requirements` answer is **never stored as a session** (no stored refresh/access token, no
+  signed-in state, no change event as signed in). The SDK keeps the requirements token (and the
+  refresh token of that pair) in memory and exposes the pending result (`fox.requirements`).
+- The requirements token is sent as Bearer only by: `getProfile`, `updateProfile`, the identifier
+  calls (add / verify), and `completeRequirements()` → `POST /v1/client/requirements/complete`
+  (Bearer requirements token) → sign-in outcome (full session, `mfa_setup_required`, or
+  `requirements` again). A `403 requirements_pending` answer with `details.requirements` /
+  `details.details` updates the pending result and is returned as a `requirements` result. On
+  `401` the SDK may renew the requirements token once with its refresh token
+  (`POST /v1/client/token`) and retry.
+- A second step (`verifyMfa`, passkey MFA, enrolment with `mfaToken`) or a refresh that answers
+  with a restricted pair: the SDK does not store it, drops any stored session, keeps the
+  requirements and raises `403 requirements_pending` (a refresh reports signed out instead).
+- **Server side**: `verifyToken` and every server binding/middleware refuse a token whose `req`
+  claim is a non-empty list with `403 requirements_pending` (`details.requirements`), after the
+  signature and claim checks. Such a token is never "signed in"; optional-auth middlewares treat
+  it as no user.
+
+### Client (publishable key)
+
+| Method | Operation | HTTP | Notes |
+|---|---|---|---|
+| `signIn({identifier, password})` | `client.sign_in` | `POST /v1/client/sign_in` | `{email, password}` keeps working. |
+| `signUp({email?, phone?, username?, password?, country, name?, profile?})` | `client.sign_up` | `POST /v1/client/sign_up` | At least one identifier (`missing_identifier`, status 0, sent nothing). `202 {status: "verification_sent", channel: "email"|"phone"}` with email or phone (code to the email if present, else SMS), else a sign-in outcome (username only). **No `labels`** (server: `400 labels_not_allowed`). Bad top-level phone: `invalid_phone`. |
+| `verifySignUp({email | phone | identifier, code})` | `client.sign_up.verify` | `POST /v1/client/sign_up/verify` | Sign-in outcome. |
+| `startSignUp({email | phone | identifier, country})` | `client.sign_up.start` | `POST /v1/client/sign_up/start` | `202 verification_sent` (+ `channel`). |
+| `checkSignUpCode({email | phone | identifier, code})` | `client.sign_up.code` | `POST /v1/client/sign_up/code` | `{status: "code_valid"}`. |
+| `completeSignUp({email | phone | identifier, code, password?, username?, name?, profile?, country?})` or `{username, country, password?}` | `client.sign_up.complete` | `POST /v1/client/sign_up/complete` | Username only: no code, `country` required. |
+| `signUpAsGuest({country})` | `client.sign_up.guest` | `POST /v1/client/sign_up/guest` | Sign-in outcome (`guest-…` username). `403 guest_disabled`. |
+| `sendSignInCode({identifier})` | `client.sign_in.code` | `POST /v1/client/sign_in/code` | `202 code_sent`; email code or SMS by kind. `{email}` keeps the old `client.sign_in.email_code`. |
+| `verifySignInCode({identifier, code})` | `client.sign_in.code.verify` | `POST /v1/client/sign_in/code/verify` | Sign-in outcome. |
+| `startPasswordReset({identifier} | {email}, redirectUrl?)` | `client.password_reset` | `POST /v1/client/password_reset` | Phone → SMS code. |
+| `confirmPasswordReset({identifier | email, code, password})` | `client.password_reset.confirm` | `POST /v1/client/password_reset/confirm` | |
+| `locate({identifier} | {email} | {phone} | {username})` | `client.locate` | `POST /v1/client/locate` | |
+| `hostForIdentifier(typed)` | — | (locate) | Classifies with the sign-in box rule, locates that kind, caches per value. |
+| `completeRequirements()` | `client.requirements.complete` | `POST /v1/client/requirements/complete` | Bearer requirements token; see the rule above. |
+| `listIdentifiers()` | `client.identifiers.list` | `GET /v1/client/identifiers` | `{identifiers, factors: {totp, passkey, recovery_codes}, frozen}`. |
+| `startIdentifierChange({action, kind, identifierId?, value?})` | `client.identifiers.changes.create` | `POST /v1/client/identifiers/changes` | Body `{action: "add"|"change"|"delete", kind, identifier_id?, value?}` → `201 {change: {id, action, kind, steps: [{step: "old_code"|"factor"|"new_code", done}], factors, expires_at}}`; SDK returns `change`. |
+| `submitOldCode(changeId, code)` | `client.identifiers.changes.old_code` | `POST /v1/client/identifiers/changes/{change_id}/old_code` | `{code}`. |
+| `passkeyOptionsForChange(changeId)` | `client.identifiers.changes.passkey.options` | `POST /v1/client/identifiers/changes/{change_id}/passkey/options` | `{passkey_token, options}`. |
+| `submitFactor(changeId, {totp} | {recoveryCode} | {passkeyToken, credential})` | `client.identifiers.changes.factor` | `POST /v1/client/identifiers/changes/{change_id}/factor` | Body `{totp}` / `{recovery_code}` / `{passkey_token, credential}`. SMS / email codes never count. |
+| `confirmIdentifierChange(changeId, {code?})` | `client.identifiers.changes.confirm` | `POST /v1/client/identifiers/changes/{change_id}/confirm` | `{user, identifiers}`; the SDK updates its stored user. |
+| `resendIdentifierChangeCode(changeId)` | `client.identifiers.changes.resend` | `POST /v1/client/identifiers/changes/{change_id}/resend` | |
+| `cancelIdentifierChange(changeId)` | `client.identifiers.changes.cancel` | `DELETE /v1/client/identifiers/changes/{change_id}` | |
+| `makeIdentifierPrimary(identifierId)` | `client.identifiers.primary` | `POST /v1/client/identifiers/{identifier_id}/primary` | |
+| `disputeIdentifierChange({token})` | `client.identifiers.dispute` | `POST /v1/client/identifiers/dispute` | No Bearer (from the notice link); freezes. |
+| `restoreIdentifierDispute(disputeId, factor)` | `client.identifiers.disputes.restore` | `POST /v1/client/identifiers/disputes/{dispute_id}/restore` | Bearer + strong factor body as `submitFactor`. |
+
+Identifier calls use the full session's access token, else the pending requirements token.
+**Sign-in box rule** (`identifierKind(typed, defaultCallingCode)`, same as the server's
+`fox_shared::identifiers::kind_of`): trim; contains `@` → email; else drop spaces, `-`, `(`, `)`,
+`.`: `+` and digits → phone; with a `default_calling_code` and 6+ digits → phone (`00…` →
+`+…`, else `+<code>` + the digits without one leading `0`); otherwise username.
+
+### Management client (secret key)
+
+| Method | Operation | HTTP | Notes |
+|---|---|---|---|
+| `users.create(appId, {email?, phone?, username?, country, name?, labels?, password?, emailVerified?, phoneVerified?, profile?})` | `users.create` | `POST /v1/applications/{app_id}/users` | **Breaking**: `email` optional; at least one identifier (`missing_identifier` locally). `409 email_exists` / `identifier_taken`. |
+| `users.list(appId, {…, emailVerified?, phoneVerified?})` | `users.list` | `GET /v1/applications/{app_id}/users` | Query `email_verified=false`, `phone_verified=false`. |
+| `users.update(appId, userId, {name?, profile?})` | `users.update` | `PATCH /v1/applications/{app_id}/users/{user_id}` | Identifiers cannot change here: `409 identifier_change_required`. |
+| `users.setLabels(appId, userId, labels)` | `users.labels.set` | `PUT /v1/applications/{app_id}/users/{user_id}/labels` | Body = the labels object; replaces all; returns the labels. The way to give a user a label they chose in your app (README recipe "Let users choose a label"). |
+| `users.identifiers.list(appId, userId)` | `users.identifiers.list` | `GET …/users/{user_id}/identifiers` | |
+| `users.identifiers.add(appId, userId, {kind, value, primary?})` | `users.identifiers.create` | `POST …/users/{user_id}/identifiers` | Owner-set values start unverified (`source: owner`). |
+| `users.identifiers.update(appId, userId, identifierId, {value?, primary?})` | `users.identifiers.update` | `PATCH …/users/{user_id}/identifiers/{identifier_id}` | |
+| `users.identifiers.delete(appId, userId, identifierId)` | `users.identifiers.delete` | `DELETE …/users/{user_id}/identifiers/{identifier_id}` | `409 last_identifier` / `required_identifier`. |
+| `users.unfreeze(appId, userId)` | `users.unfreeze` | `POST …/users/{user_id}/unfreeze` | |
+| `links.verify(token, {expectEmail?, expectUserId?})` | `links.verify` | `POST /v1/links/verify` | Body `{token, expect_email?, expect_user_id?}` → `{valid, user_id, identifier}`, or `410 link_stale`. |
+
+The owner identifier calls and `unfreeze` may answer `202 {status: "approval_requested", request}`
+(a dashboard Support member's call waiting for an owner/admin): return it as a result, not an error.
+
+### Error codes
+
+Expose them as constants (`ErrorCodes` / an enum) and pass them through as the error's `code`:
+
+| Code | Status | Notes |
+|---|---|---|
+| `strong_factor_required` | 403 | `details.factors` (`totp`, `passkey`, `recovery_code`); `refusalOf` → `{code, factors}` |
+| `link_stale` | 410 | ask for a new link |
+| `requirements_pending` | 403 | `details.requirements`; `refusalOf` → `{code, requirements}` |
+| `identifier_taken` | 409 | |
+| `identifier_change_required` | 409 | `details.field` |
+| `last_identifier`, `required_identifier` | 409 | |
+| `identifiers_frozen` | 423 | `refusalOf` → `{code}` |
+| `labels_not_allowed` | 400 | sign-up with labels |
+| `guest_disabled` | 403 | |
+| `missing_identifier` | 400 | also raised locally (status 0) before sending |
+| `plan_limit` | 402 | |
+| `custom_field_not_deletable` | 422 | |
+| `invalid_phone`, `invalid_username` | 400 | |
+
 ## Packaging
 
 - License MIT, README with install + 10-line quick start (client and server), CHANGELOG, CI

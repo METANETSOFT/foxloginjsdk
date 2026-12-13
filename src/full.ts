@@ -8,8 +8,9 @@ import * as magic_link from "./magic-link.js";
 import * as passkeys from "./passkeys.js";
 import * as hosted from "./hosted.js";
 import * as invitations from "./invitations.js";
+import * as identifiers from "./identifiers.js";
 import type { HostedPage } from "./client.js";
-import type { User, SignInResult, Passkey, PasskeyChallenge, InvitationInfo, SocialProvider, StepUpResult, LinkRequired, MagicLinkResult, RedirectResult } from "./types.js";
+import type { User, SignInResult, Passkey, PasskeyChallenge, InvitationInfo, SocialProvider, StepUpResult, LinkRequired, MagicLinkResult, RedirectResult, Identifier, IdentifierChange, IdentifierKind, IdentifierList, StrongFactor } from "./types.js";
 
 export class FoxLogin extends FoxLoginFrontend {
   /**
@@ -372,4 +373,68 @@ export class FoxLogin extends FoxLoginFrontend {
     return invitations.acceptInvitation(this, input);
   }
 
+
+  /** The signed-in user's identifiers, the strong factors the account has, and whether changes are frozen. */
+  listIdentifiers(): Promise<IdentifierList> {
+    return identifiers.listIdentifiers(this);
+  }
+
+  /**
+   * Starts adding, changing or deleting an email, phone or username (see
+   * `foxlogin/frontend/identifiers`). Needs a strong factor on the account (`403
+   * strong_factor_required`) except for the first email or phone of an account without one.
+   */
+  startIdentifierChange(input: { action: "add" | "change" | "delete"; kind: IdentifierKind; identifierId?: string; value?: string }): Promise<IdentifierChange> {
+    return identifiers.startIdentifierChange(this, input);
+  }
+
+  /** The `old_code` step of an identifier change. */
+  submitOldCode(changeId: string, code: string): Promise<IdentifierChange> {
+    return identifiers.submitOldCode(this, changeId, code);
+  }
+
+  /** The `factor` step with a passkey, low level: the browser options. */
+  passkeyOptionsForChange(changeId: string): Promise<PasskeyChallenge> {
+    return identifiers.passkeyOptionsForChange(this, changeId);
+  }
+
+  /** The `factor` step: `{ totp }`, `{ recoveryCode }` or `{ passkeyToken, credential }`. */
+  submitFactor(changeId: string, factor: StrongFactor): Promise<IdentifierChange> {
+    return identifiers.submitFactor(this, changeId, factor);
+  }
+
+  /** Browser: the `factor` step with the browser's passkey prompt. */
+  verifyIdentifierChangeWithPasskey(changeId: string): Promise<IdentifierChange> {
+    return passkeys.verifyIdentifierChangeWithPasskey(this, changeId);
+  }
+
+  /** Applies the change (with the code sent to the new value when there is one). */
+  confirmIdentifierChange(changeId: string, input: { code?: string } = {}): Promise<{ user: User; identifiers: Identifier[] }> {
+    return identifiers.confirmIdentifierChange(this, changeId, input);
+  }
+
+  /** Sends the open code of the change again. */
+  resendIdentifierChangeCode(changeId: string): Promise<IdentifierChange> {
+    return identifiers.resendIdentifierChangeCode(this, changeId);
+  }
+
+  /** Drops an unfinished change. */
+  cancelIdentifierChange(changeId: string): Promise<void> {
+    return identifiers.cancelIdentifierChange(this, changeId);
+  }
+
+  /** Makes a verified extra value the primary one of its kind. */
+  makeIdentifierPrimary(identifierId: string): Promise<{ user?: User; identifiers: Identifier[] }> {
+    return identifiers.makeIdentifierPrimary(this, identifierId);
+  }
+
+  /** "This was not me", from the dispute link an old value got after a change. Freezes identifier changes. */
+  disputeIdentifierChange(input: { token: string; region?: string }): Promise<{ status: string; dispute_id?: string; [k: string]: unknown }> {
+    return identifiers.disputeIdentifierChange(this, input);
+  }
+
+  /** Restores the old value after a dispute with a strong factor the account had before the change. */
+  restoreIdentifierDispute(disputeId: string, factor: StrongFactor): Promise<{ user: User; identifiers: Identifier[] }> {
+    return identifiers.restoreIdentifierDispute(this, disputeId, factor);
+  }
 }

@@ -1,7 +1,7 @@
 import { Discovery, HostPolicy, builtinRegionHost, envBaseUrl, fillPath, inBrowser, operationOf, type DiscoveryDocument, type RequestOptions } from "./discovery.js";
 import { FoxLoginError, request } from "./errors.js";
-import type { MfaRequired, OwnSession, Session, SignInResult, TokenPair, User } from "./types.js";
-import { isValidEmail, normalizePhone } from "./validate.js";
+import type { MfaRequired, OwnSession, RequirementsDetails, RequirementsResult, Session, SignInResult, SignUpResult, TokenPair, User } from "./types.js";
+import { identifierKind, isValidEmail, normalizePhone } from "./validate.js";
 
 /** Where the session (refresh token and user) is kept between page loads. */
 export interface SessionStorage {
@@ -72,6 +72,43 @@ interface Stored {
   session_id?: string;
 }
 
+/**
+ * Input of `completeSignUp`: the value the code went to (`email`, `phone` or the sign-in box
+ * `identifier`) with the code, or for a username-only sign-up `username` and `country` without
+ * a code. `password` when the application uses passwords; `name`, `profile` as at `signUp`.
+ */
+export type CompleteSignUpInput = (
+  | (({ email: string } | { phone: string } | { identifier: string }) & { code: string; username?: string; country?: string })
+  | { username: string; country: string }
+) & { password?: string; name?: string; profile?: Record<string, unknown> };
+
+/** A sign-in waiting for its requirements (kept in memory only). */
+interface Pending {
+  token: string;
+  refreshToken: string | null;
+  host: string;
+  user?: User;
+  requirements: string[];
+  details: RequirementsDetails;
+  expiresIn: number;
+}
+
+/** The wire form of `status: "requirements"`: a token pair whose access token is restricted. */
+interface RequirementsWire {
+  status: "requirements";
+  requirements?: string[];
+  details?: Partial<RequirementsDetails> | null;
+  requirements_token?: string;
+  access_token?: string;
+  refresh_token?: string;
+  expires_in?: number;
+  user?: User;
+}
+
+function detailsOf(d: Partial<RequirementsDetails> | null | undefined): RequirementsDetails {
+  return { fields: Array.isArray(d?.fields) ? d.fields : [], identifiers: Array.isArray(d?.identifiers) ? d.identifiers : [], verify: Array.isArray(d?.verify) ? d.verify : [] };
+}
+
 /** `pk_live_eu_…` → `eu`. */
 export function regionFromPublishableKey(key: string): string {
   const m = /^pk_(?:live|test)_([a-z]{2})_/.exec(key);
@@ -114,7 +151,9 @@ function rgnOfToken(token: string | undefined): string | null {
   }
 }
 
-export interface FieldRule { mode: "off" | "optional" | "required"; editable: boolean }
+/** A user field's mode. `on` (older configurations) means `optional`. */
+export type FieldMode = "off" | "optional" | "required" | "on";
+export interface FieldRule { mode: FieldMode; editable: boolean }
 export interface AppConfig {
   id: string;
   name: string;
@@ -123,7 +162,13 @@ export interface AppConfig {
    * `username` (since contract 0.11): the password sign-in also takes the username as
    * `identifier`; show "Email or username" on the form.
    */
-  sign_in: { password: boolean; email_code: boolean; magic_link?: boolean; username?: boolean };
+  sign_in: { password: boolean; email_code: boolean; magic_link?: boolean; username?: boolean; sms?: boolean };
+  /**
+   * Which sign-in identifiers sign-up takes (off / optional / required; `phone` is off unless
+   * SMS sign-in is on), guest accounts, and the calling code the sign-in box adds to a national
+   * number (`"90"`). Older servers leave it out (email required, nothing else).
+   */
+  identifiers?: { email: FieldMode; phone: FieldMode; username: FieldMode; guest: boolean; default_calling_code: string | null };
   /** `invitation_only`: hide the sign-up form; people join with `acceptInvitation`. */
   sign_up?: { mode: "public" | "invitation_only" };
   /** `link`: `startPasswordReset` emails a link to your reset page instead of a code. */
@@ -131,8 +176,10 @@ export interface AppConfig {
   passkeys?: { enabled: boolean; rp_id?: string };
   providers: { google: { enabled: boolean }; microsoft?: { enabled: boolean }; github?: { enabled: boolean }; apple?: { enabled: boolean } };
   user_fields: {
+    /** Built-in fields by key; `email` is one of them (its mode decides whether sign-up asks for an email). */
     fields: Record<string, FieldRule>;
-    custom: { key: string; label: string; type: "text" | "number" | "date" | "boolean" | "select" | "url"; mode: FieldRule["mode"]; editable: boolean; options?: string[] }[];
+    /** `off_since`: when a custom field was turned off (it can be deleted 30 days later). */
+    custom: { key: string; label: string; type: "text" | "number" | "date" | "boolean" | "select" | "url"; mode: FieldMode; editable: boolean; options?: string[]; off_since?: string | null }[];
   };
   country_restriction: { mode: "all" | "only_listed"; countries: string[] };
   /** Users live in their country's region: hosts per region and the country → region map. */
@@ -171,6 +218,8 @@ export class FoxLoginFrontend {
   /** @internal */ mfaHosts = new Map<string, string>();
   /** The magic-link verifier, where there is no web storage to keep it in. */
   /** @internal */ magic: string | null = null;
+  /** A sign-in that ended in `status: "requirements"`: its restricted token, never a session. */
+  /** @internal */ pending: Pending | null = null;
 
   constructor(opts: FoxLoginOptions) {
     this.key = opts.publishableKey;
@@ -327,7 +376,7 @@ export class FoxLoginFrontend {
    * answers without telling whether the user exists (an unknown one gets the region asked).
    * The SDK calls it itself before a sign-in; call it to send your own calls to that host.
    */
-  async locate(input: { email: string } | { phone: string } | { username: string }): Promise<{ region: string; host: string }> {
+  async locate(input: { email: string } | { phone: string } | { username: string } | { identifier: string }): Promise<{ region: string; host: string }> {
     const r = await this.post<{ region: string; host: string }>("client.locate", input);
     return { region: r.region, host: this.hostOverrides[r.region.toUpperCase()] ?? r.host.replace(/\/$/, "") };
   }
@@ -349,14 +398,41 @@ export class FoxLoginFrontend {
   }
 
   /**
-   * Host for a sign-in `identifier`: an address (with `@`) is located as an email; anything
-   * else is located as a username when the application's `sign_in.username` is on, else the
-   * entry host answers.
+   * The region host where a sign-in box value (email, phone or username) signs in, read the
+   * way Fox Login reads it (`identifierKind`, with the application's `default_calling_code`):
+   * an email or phone is located as such; a username is located when the application takes
+   * usernames (`sign_in.username`, or `identifiers.username` not `off`), else the entry host
+   * answers. Asked once per value and cached; Fox Login answers without telling whether the
+   * user exists.
    */
-  /** @internal */ async hostForIdentifier(identifier: string): Promise<string> {
-    if (identifier.includes("@")) return this.hostForEmail(identifier);
+  async hostForIdentifier(identifier: string): Promise<string> {
+    if (identifier.includes("@")) return this.hostForEmail(identifier.trim());
     const cfg = await this.getAppConfig().catch(() => null);
-    return cfg?.sign_in?.username ? this.hostForUsername(identifier) : this.entryHost();
+    const { kind, value } = identifierKind(identifier, cfg?.identifiers?.default_calling_code);
+    if (kind === "email") return this.hostForEmail(value);
+    if (kind === "phone") return this.hostForPhone(value);
+    const usernames = cfg?.sign_in?.username || (cfg?.identifiers?.username !== undefined && cfg.identifiers.username !== "off");
+    return usernames ? this.hostForUsername(value) : this.entryHost();
+  }
+
+  /** Host of a sign-up or code step by whichever identifier it names. @internal */
+  async hostForAny(input: { email?: string; phone?: string; username?: string; identifier?: string }): Promise<string> {
+    if (input.email) return this.hostForEmail(input.email);
+    if (input.phone) return this.hostForPhone(input.phone);
+    if (input.identifier) return this.hostForIdentifier(input.identifier);
+    if (input.username) return this.hostForUsername(input.username);
+    return this.entryHost();
+  }
+
+  /** Remembers where a sign-up's values live, so their codes are checked there. @internal */
+  rememberHost(input: { email?: string; phone?: string; username?: string; identifier?: string }, host: string): void {
+    if (input.email) this.emailHosts.set(input.email.trim().toLowerCase(), host);
+    if (input.phone) this.emailHosts.set(`phone:${normalizePhone(input.phone) ?? input.phone.trim()}`, host);
+    if (input.username) this.emailHosts.set(`username:${input.username.trim().toLowerCase()}`, host);
+    if (input.identifier) {
+      const { kind, value } = identifierKind(input.identifier);
+      this.rememberHost({ [kind]: value }, host);
+    }
   }
 
   /** @internal */ async hostForEmail(email: string): Promise<string> {
@@ -436,7 +512,20 @@ export class FoxLoginFrontend {
     return this.send<T>(operation, { host, body });
   }
 
+  /**
+   * Stores a full session. A restricted token pair (`status: "requirements"`, from a second
+   * step or a refresh) is never stored: the session is dropped, the requirements are kept
+   * (`requirements`) and `403 requirements_pending` is thrown.
+   */
   /** @internal */ async save(user: User, t: TokenPair, host?: string): Promise<void> {
+    const w = t as TokenPair & Partial<RequirementsWire>;
+    if (w.status === "requirements" || (Array.isArray(w.requirements) && w.requirements.length > 0) || typeof w.requirements_token === "string") {
+      const at = host ?? (await this.sessionHost());
+      await this.clear();
+      const p = await this.holdRequirements({ ...w, status: "requirements", user: w.user ?? user }, at);
+      throw new FoxLoginError({ status: 403, code: "requirements_pending", message: "This sign-in still has requirements to meet (see `requirements`).", details: { requirements: p.requirements, details: p.details } });
+    }
+    this.pending = null;
     const keep = host === undefined && this.session ? { host: this.session.host, host_region: this.session.host_region } : { host };
     this.session = { ...keep, user, refresh_token: t.refresh_token, access_token: t.access_token, expires_at: Date.now() + t.expires_in * 1000, session_id: t.session_id ?? this.session?.session_id };
     await this.storage.set(this.storageKey, JSON.stringify(this.session));
@@ -480,8 +569,14 @@ export class FoxLoginFrontend {
     return this.finishSignIn(await this.post<Session | MfaRequired>(operation, body, at), at);
   }
 
-  /** Stores the session a sign-in step answered with, or hands on the second step it asks for. */
-  /** @internal */ async finishSignIn(r: Session | MfaRequired, host: string): Promise<SignInResult> {
+  /**
+   * Stores the session a sign-in step answered with, or hands on the second step it asks for.
+   * A `status: "requirements"` answer is never stored as a session: its restricted token is
+   * kept in memory for `completeRequirements`, `getProfile`, `updateProfile` and identifier
+   * changes.
+   */
+  /** @internal */ async finishSignIn(r: Session | MfaRequired | RequirementsWire, host: string): Promise<SignInResult> {
+    if ("status" in r && r.status === "requirements") return this.holdRequirements(r as RequirementsWire, host);
     if ("status" in r && (r.status === "mfa_required" || r.status === "mfa_setup_required")) {
       this.mfaHosts.set(r.mfa_token, host);
       return { status: r.status, mfaToken: r.mfa_token, ...(Array.isArray(r.factors) ? { factors: r.factors } : {}) };
@@ -489,8 +584,75 @@ export class FoxLoginFrontend {
     const s = r as Session;
     // The session belongs to the user's region (a Google sign-up may be created elsewhere).
     const sessionHost = s.user?.region ? await this.hostOf(s.user.region) : host;
+    this.pending = null;
     await this.save(s.user, s, sessionHost);
     return { status: "signed_in", user: s.user };
+  }
+
+  /** @internal */ async holdRequirements(r: RequirementsWire, host: string): Promise<RequirementsResult> {
+    const token = r.requirements_token ?? r.access_token ?? "";
+    const at = r.user?.region ? await this.hostOf(r.user.region) : host;
+    this.pending = {
+      token,
+      refreshToken: r.refresh_token ?? null,
+      host: at,
+      ...(r.user ? { user: r.user } : {}),
+      requirements: Array.isArray(r.requirements) ? r.requirements : [],
+      details: detailsOf(r.details),
+      expiresIn: typeof r.expires_in === "number" ? r.expires_in : 600,
+    };
+    return this.requirementsResult(this.pending);
+  }
+
+  /** @internal */ requirementsResult(p: Pending): RequirementsResult {
+    return { status: "requirements", requirements: p.requirements, details: p.details, requirementsToken: p.token, expiresIn: p.expiresIn, ...(p.user ? { user: p.user } : {}) };
+  }
+
+  /**
+   * The open requirements of the last sign-in that ended in `status: "requirements"`, or null.
+   * Kept in memory only (a reload drops it: the user signs in again).
+   */
+  get requirements(): RequirementsResult | null {
+    return this.pending ? this.requirementsResult(this.pending) : null;
+  }
+
+  /**
+   * Finishes a sign-in that answered `status: "requirements"` once the forms are done (fields
+   * filled with `updateProfile`, identifiers added or verified with the identifier change
+   * calls): `signed_in` with a full session, or `requirements` again with what is still open
+   * (also `mfa_setup_required` when only a second factor is left). An expired requirements
+   * token is renewed once with the sign-in's refresh token.
+   */
+  async completeRequirements(): Promise<SignInResult> {
+    const p = this.pending;
+    if (!p) throw new FoxLoginError({ status: 0, code: "no_requirements", message: "No sign-in is waiting for requirements.", retryable: false });
+    const call = (token: string) => this.send<Session | MfaRequired | RequirementsWire>("client.requirements.complete", { host: p.host, headers: { authorization: `Bearer ${token}` } });
+    let r: Session | MfaRequired | RequirementsWire;
+    try {
+      try {
+        r = await call(p.token);
+      } catch (e) {
+        if (!(e instanceof FoxLoginError && e.status === 401 && p.refreshToken)) throw e;
+        const t = await this.send<TokenPair & Partial<RequirementsWire>>("client.token.refresh", { host: p.host, body: { refresh_token: p.refreshToken } });
+        p.token = t.requirements_token ?? t.access_token;
+        p.refreshToken = t.refresh_token ?? p.refreshToken;
+        r = await call(p.token);
+      }
+    } catch (e) {
+      if (e instanceof FoxLoginError && e.code === "requirements_pending") {
+        const left = e.details.requirements;
+        if (Array.isArray(left)) p.requirements = left.filter((x): x is string => typeof x === "string");
+        if (e.details.details && typeof e.details.details === "object") p.details = detailsOf(e.details.details as Partial<RequirementsDetails>);
+        return this.requirementsResult(p);
+      }
+      throw e;
+    }
+    return this.finishSignIn(r, p.host);
+  }
+
+  /** Drops a sign-in waiting for requirements (the user chose to sign in again). */
+  cancelRequirements(): void {
+    this.pending = null;
   }
 
   /**
@@ -530,32 +692,65 @@ export class FoxLoginFrontend {
   }
 
   /**
-   * Always resolves to `{status: "verification_sent"}`, also when the address already has an
-   * account. `profile` holds the values of the application's user fields (see `getAppConfig`).
+   * Creates an account with an email, a phone number (E.164), a username, or several of them
+   * (the kinds the application's `identifiers` take; at least one). With an email or a phone a
+   * code goes to it (the email when both are given) and the answer is
+   * `{status: "verification_sent", channel}`, also when the value already has an account;
+   * finish with `verifySignUp`. With a username only the account is created at once and the
+   * answer is a sign-in outcome (`signed_in`, `requirements`, …). `profile` holds the values of
+   * the application's user fields (see `getAppConfig`). Sign-up takes no labels (`400
+   * labels_not_allowed`): your backend sets them with `admin.users.setLabels`.
    */
-  async signUp(input: { email: string; password: string; country: string; name?: string; profile?: Record<string, unknown> }): Promise<{ status: "verification_sent" }> {
-    if (!isValidEmail(input.email)) {
-      throw new FoxLoginError({ status: 0, code: "invalid_email", message: "Enter a valid email address.", details: { field: "email" } });
-    }
-    const phone = input.profile?.phone;
-    if (typeof phone === "string" && phone.trim() && !normalizePhone(phone)) {
-      throw new FoxLoginError({ status: 0, code: "invalid_field", message: "phone: an international number such as +905321234567.", details: { field: "phone" } });
-    }
+  async signUp(input: { email?: string; phone?: string; username?: string; password?: string; country: string; name?: string; profile?: Record<string, unknown> }): Promise<SignUpResult> {
+    const body = this.checkIdentifiers(input);
     // The user is stored in their country's region: send the sign-up to that region's host.
-    let host = await this.hostOf(await this.regionForCountry(input.country));
-    try {
-      await this.post("client.sign_up", input, host);
-    } catch (e) {
-      if (!(e instanceof FoxLoginError && e.code === "wrong_region" && typeof e.details.host === "string")) throw e;
-      host = this.hostOverrides[String(e.details.region ?? "").toUpperCase()] ?? e.details.host;
-      await this.post("client.sign_up", input, host);
+    const first = await this.hostOf(await this.regionForCountry(input.country));
+    const { r, host } = await this.postFollowingRegion<{ status: "verification_sent"; channel?: "email" | "phone" } | Session | MfaRequired | RequirementsWire>("client.sign_up", body, first);
+    this.rememberHost(body, host);
+    if (r && typeof r === "object" && "status" in r && r.status === "verification_sent") {
+      return { status: "verification_sent", ...(r.channel ? { channel: r.channel } : {}) };
     }
-    this.emailHosts.set(input.email.trim().toLowerCase(), host);
-    return { status: "verification_sent" };
+    if (!r) return { status: "verification_sent" };
+    return this.finishSignIn(r as Session | MfaRequired | RequirementsWire, host);
   }
 
-  async verifySignUp(input: { email: string; code: string }): Promise<SignInResult> {
-    return this.completeSignIn("client.sign_up.verify", input, await this.hostForEmail(input.email));
+  /** Validates the identifiers of a sign-up input before anything is sent. @internal */
+  checkIdentifiers<T extends { email?: string; phone?: string; username?: string; profile?: Record<string, unknown> }>(input: T): T {
+    const out = { ...input };
+    if (input.email !== undefined && !isValidEmail(input.email)) {
+      throw new FoxLoginError({ status: 0, code: "invalid_email", message: "Enter a valid email address.", details: { field: "email" } });
+    }
+    // `phone` is `invalid_phone` (the server's code); `profile.phone` keeps `invalid_field`.
+    const phoneOf = (v: unknown, code: string) => {
+      if (typeof v !== "string" || !v.trim()) return undefined;
+      const p = normalizePhone(v);
+      if (!p) throw new FoxLoginError({ status: 0, code, message: "phone: an international number such as +905321234567.", details: { field: "phone" } });
+      return p;
+    };
+    const phone = phoneOf(input.phone, "invalid_phone");
+    if (phone) out.phone = phone;
+    phoneOf(input.profile?.phone, "invalid_field");
+    const has = (v: unknown) => typeof v === "string" && v.trim() !== "";
+    if (!has(input.email) && !has(input.phone) && !has(input.username) && !has(input.profile?.phone) && !has(input.profile?.username)) {
+      throw new FoxLoginError({ status: 0, code: "missing_identifier", message: "Enter an email address, a phone number or a username.", details: { field: "identifier" } });
+    }
+    return out;
+  }
+
+  /** Signs up with the code from `signUp` (sent to the email, else the phone). */
+  async verifySignUp(input: { email: string; code: string } | { phone: string; code: string } | { identifier: string; code: string }): Promise<SignInResult> {
+    return this.completeSignIn("client.sign_up.verify", input, await this.hostForAny(input));
+  }
+
+  /**
+   * A guest account: no email, phone or password; the user gets a `guest-…` username and is
+   * signed in. Needs the application's `identifiers.guest` (Pro plan; else `403
+   * guest_disabled`). A guest adds an email or phone later with `startIdentifierChange`.
+   */
+  async signUpAsGuest(input: { country: string }): Promise<SignInResult> {
+    const first = await this.hostOf(await this.regionForCountry(input.country));
+    const { r, host } = await this.postFollowingRegion<Session | MfaRequired | RequirementsWire>("client.sign_up.guest", { country: input.country }, first);
+    return this.finishSignIn(r, host);
   }
 
   /**
@@ -564,6 +759,7 @@ export class FoxLoginFrontend {
    * before. A wrong or unknown username answers like a wrong password (`401 invalid_credentials`).
    */
   async signIn(input: { email: string; password: string } | { identifier: string; password: string }): Promise<SignInResult> {
+    // The sign-in box: an email address, a phone number or a username (see `identifierKind`).
     if ("identifier" in input && typeof input.identifier === "string") {
       const identifier = input.identifier.trim();
       return this.completeSignIn("client.sign_in", { identifier, password: input.password }, await this.hostForIdentifier(identifier));
@@ -593,14 +789,31 @@ export class FoxLoginFrontend {
     return this.atAccountHost<T>(operation, { headers: { authorization: `Bearer ${token}` }, body });
   }
 
-  /** Emails a sign-in code. Always resolves to `{status: "code_sent"}`. */
-  async sendSignInCode(input: { email: string }): Promise<{ status: "code_sent" }> {
-    return this.post("client.sign_in.email_code", input, await this.hostForEmail(input.email));
+  /**
+   * Sends a sign-in code: `{identifier}` (the sign-in box: an email gets an email code, a phone
+   * an SMS) or `{email}` (the email-code sign-in, as before). Always resolves to
+   * `{status: "code_sent"}`, whether or not an account has the value.
+   */
+  async sendSignInCode(input: { email: string } | { identifier: string }): Promise<{ status: "code_sent" }> {
+    if ("identifier" in input && typeof input.identifier === "string") {
+      const identifier = input.identifier.trim();
+      return this.post("client.sign_in.code", { identifier }, await this.hostForIdentifier(identifier));
+    }
+    const { email } = input as { email: string };
+    return this.post("client.sign_in.email_code", { email }, await this.hostForEmail(email));
   }
 
-  /** Signs in with the emailed code (passwordless). */
-  async signInWithCode(input: { email: string; code: string }): Promise<SignInResult> {
-    return this.completeSignIn("client.sign_in.email_code.verify", input, await this.hostForEmail(input.email));
+  /** Signs in with the code `sendSignInCode({identifier})` sent (passwordless). */
+  async verifySignInCode(input: { identifier: string; code: string }): Promise<SignInResult> {
+    const identifier = input.identifier.trim();
+    return this.completeSignIn("client.sign_in.code.verify", { identifier, code: input.code }, await this.hostForIdentifier(identifier));
+  }
+
+  /** Signs in with the emailed code (passwordless); `{identifier, code}` is `verifySignInCode`. */
+  async signInWithCode(input: { email: string; code: string } | { identifier: string; code: string }): Promise<SignInResult> {
+    if ("identifier" in input && typeof input.identifier === "string") return this.verifySignInCode(input);
+    const { email, code } = input as { email: string; code: string };
+    return this.completeSignIn("client.sign_in.email_code.verify", { email, code }, await this.hostForEmail(email));
   }
 
   /**
@@ -610,9 +823,10 @@ export class FoxLoginFrontend {
    * dashboard) plus `?reset_token=…`; finish with `confirmPasswordResetLink`. Always resolves
    * the same way, whether or not the address has an account.
    */
-  async startPasswordReset(input: { email: string; redirectUrl?: string }): Promise<{ status: "code_sent" | "link_sent" }> {
-    const body = { email: input.email, ...(input.redirectUrl ? { redirect_url: input.redirectUrl } : {}) };
-    return this.post("client.password_reset", body, await this.hostForEmail(input.email));
+  async startPasswordReset(input: ({ email: string } | { identifier: string }) & { redirectUrl?: string }): Promise<{ status: "code_sent" | "link_sent" }> {
+    const who = "identifier" in input && typeof input.identifier === "string" ? { identifier: input.identifier.trim() } : { email: (input as { email: string }).email };
+    const body = { ...who, ...(input.redirectUrl ? { redirect_url: input.redirectUrl } : {}) };
+    return this.post("client.password_reset", body, await this.hostForAny(who));
   }
 
   /** Is the `reset_token` of a reset link still good? Throws `invalid_reset_token` when not. */
@@ -625,9 +839,13 @@ export class FoxLoginFrontend {
     return this.completeSignIn("client.password_reset.link.confirm", { token: input.token, password: input.password }, await this.hostOfToken(input.token, "prt"));
   }
 
-  /** Sets the new password with the emailed code, ends all other sessions and signs in. */
-  async confirmPasswordReset(input: { email: string; code: string; password: string }): Promise<SignInResult> {
-    return this.completeSignIn("client.password_reset.confirm", input, await this.hostForEmail(input.email));
+  /**
+   * Sets the new password with the code (emailed, or by SMS for `{identifier}` that is a
+   * phone), ends all other sessions and signs in.
+   */
+  async confirmPasswordReset(input: ({ email: string } | { identifier: string }) & { code: string; password: string }): Promise<SignInResult> {
+    const who = "identifier" in input && typeof input.identifier === "string" ? { identifier: input.identifier.trim() } : { email: (input as { email: string }).email };
+    return this.completeSignIn("client.password_reset.confirm", { ...who, code: input.code, password: input.password }, await this.hostForAny(who));
   }
 
   /**
@@ -664,6 +882,8 @@ export class FoxLoginFrontend {
         await this.clear();
         return null;
       }
+      // The account owes something new: signed out, `requirements` holds what.
+      if (e instanceof FoxLoginError && e.code === "requirements_pending" && this.pending) return null;
       throw e;
     }
   }
@@ -674,9 +894,7 @@ export class FoxLoginFrontend {
    * whether this session passed it).
    */
   async getProfile(): Promise<User> {
-    const token = await this.getToken();
-    if (!token) throw new FoxLoginError({ status: 401, code: "signed_out", message: "Sign in first.", retryable: false });
-    const u = await this.atAccountHost<User>("client.profile.get", { headers: { authorization: `Bearer ${token}` } });
+    const u = await this.authedAny<User>("client.profile.get");
     await this.updateStoredUser(u);
     return u;
   }
@@ -687,14 +905,25 @@ export class FoxLoginFrontend {
    * Errors: field_not_editable, missing_field, invalid_field, field_taken (see `details.field`).
    */
   async updateProfile(input: { name?: string | null; profile?: Record<string, unknown> }): Promise<User> {
-    const token = await this.getToken();
-    if (!token) throw new FoxLoginError({ status: 401, code: "signed_out", message: "Sign in first.", retryable: false });
-    const u = await this.atAccountHost<User>("client.profile.update", { headers: { authorization: `Bearer ${token}` }, body: input });
+    const u = await this.authedAny<User>("client.profile.update", input);
     await this.updateStoredUser(u);
     return u;
   }
 
+  /**
+   * A call with the full session's access token, or, while a sign-in waits for its
+   * requirements, with the requirements token (the endpoints that meet requirements take it).
+   */
+  /** @internal */ async authedAny<T>(operation: string, body?: unknown, params?: Record<string, string>): Promise<T> {
+    const token = await this.getToken();
+    if (token) return this.atAccountHost<T>(operation, { headers: { authorization: `Bearer ${token}` }, body, params });
+    const p = this.pending;
+    if (!p) throw new FoxLoginError({ status: 401, code: "signed_out", message: "Sign in first.", retryable: false });
+    return this.send<T>(operation, { host: p.host, headers: { authorization: `Bearer ${p.token}` }, body, params });
+  }
+
   /** @internal */ async updateStoredUser(u: User): Promise<void> {
+    if (this.pending && !this.session) this.pending.user = u;
     if (!this.session) return;
     this.session = { ...this.session, user: u };
     await this.storage.set(this.storageKey, JSON.stringify(this.session));
@@ -768,31 +997,51 @@ export class FoxLoginFrontend {
    * Sign-up in steps (email, code, password), step 1: emails a six-digit code. No user exists
    * yet. Always resolves to `{status: "verification_sent"}`. `signUp` keeps working; use either.
    */
-  async startSignUp(input: { email: string; country: string }): Promise<{ status: "verification_sent" }> {
-    if (!isValidEmail(input.email)) {
-      throw new FoxLoginError({ status: 0, code: "invalid_email", message: "Enter a valid email address.", details: { field: "email" } });
-    }
+  async startSignUp(input: ({ email: string } | { phone: string } | { identifier: string }) & { country: string }): Promise<{ status: "verification_sent"; channel?: "email" | "phone" }> {
+    const who = this.stepIdentifier(input);
     const first = await this.hostOf(await this.regionForCountry(input.country));
-    const { host } = await this.postFollowingRegion("client.sign_up.start", { email: input.email, country: input.country }, first);
-    this.emailHosts.set(input.email.trim().toLowerCase(), host);
-    return { status: "verification_sent" };
+    const { r, host } = await this.postFollowingRegion<{ status: "verification_sent"; channel?: "email" | "phone" } | undefined>("client.sign_up.start", { ...who, country: input.country }, first);
+    this.rememberHost(who, host);
+    return { status: "verification_sent", ...(r?.channel ? { channel: r.channel } : {}) };
+  }
+
+  /** The `email` / `phone` / `identifier` of a sign-up step, checked. @internal */
+  stepIdentifier(input: { email?: string; phone?: string; identifier?: string }): { email: string } | { phone: string } | { identifier: string } {
+    if (typeof input.email === "string") {
+      if (!isValidEmail(input.email)) throw new FoxLoginError({ status: 0, code: "invalid_email", message: "Enter a valid email address.", details: { field: "email" } });
+      return { email: input.email };
+    }
+    if (typeof input.phone === "string") {
+      const phone = normalizePhone(input.phone);
+      if (!phone) throw new FoxLoginError({ status: 0, code: "invalid_phone", message: "phone: an international number such as +905321234567.", details: { field: "phone" } });
+      return { phone };
+    }
+    if (typeof input.identifier === "string" && input.identifier.trim()) return { identifier: input.identifier.trim() };
+    throw new FoxLoginError({ status: 0, code: "missing_identifier", message: "Enter an email address or a phone number.", details: { field: "identifier" } });
   }
 
   /** Step 2 (optional): is the code right? Does not use it up. Throws `invalid_code` when not. */
-  async checkSignUpCode(input: { email: string; code: string }): Promise<{ status: "code_valid" }> {
-    return this.post("client.sign_up.code", input, await this.hostForEmail(input.email));
+  async checkSignUpCode(input: ({ email: string } | { phone: string } | { identifier: string }) & { code: string }): Promise<{ status: "code_valid" }> {
+    return this.post("client.sign_up.code", input, await this.hostForAny(input));
   }
 
   /**
    * Step 3: the code, the password and the profile create the user and sign them in. A
-   * rejected password or field does not use the code up: correct it and send again.
+   * rejected password or field does not use the code up: correct it and send again. A
+   * username-only sign-up has no code: `{ username, password?, country }`.
    */
-  async completeSignUp(input: { email: string; code: string; password: string; name?: string; profile?: Record<string, unknown> }): Promise<SignInResult> {
-    return this.completeSignIn("client.sign_up.complete", input, await this.hostForEmail(input.email));
+  async completeSignUp(input: CompleteSignUpInput): Promise<SignInResult> {
+    if (!("email" in input) && !("phone" in input) && !("identifier" in input)) {
+      const first = await this.hostOf(await this.regionForCountry(input.country));
+      const { r, host } = await this.postFollowingRegion<Session | MfaRequired | RequirementsWire>("client.sign_up.complete", input, first);
+      return this.finishSignIn(r, host);
+    }
+    return this.completeSignIn("client.sign_up.complete", input, await this.hostForAny(input as { email?: string; phone?: string; identifier?: string }));
   }
 
   /** Ends the session on the server and locally. */
   async signOut(): Promise<void> {
+    this.pending = null;
     await this.loaded;
     const s = this.session;
     const host = await this.sessionHost();
