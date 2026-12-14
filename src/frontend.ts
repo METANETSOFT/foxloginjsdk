@@ -18,7 +18,7 @@
 //   foxlogin/frontend/profile-phone  the sign-in phone, proved with a texted code and a fresh proof
 // `FoxLogin` from "foxlogin" (or "foxlogin/frontend/all") is the same client with every
 // feature as a method.
-export { FoxLoginFrontend, memoryStorage, localStorageStorage, regionFromPublishableKey } from "./client.js";
+export { FoxLoginFrontend, memoryStorage, localStorageStorage, regionFromPublishableKey, storageKeyForKey } from "./client.js";
 export type { FoxLoginOptions, SessionStorage, AuthState, AppConfig, FieldRule, FieldMode, HostedPage, ClientRequestOptions, CompleteSignUpInput } from "./client.js";
 export { createPkce } from "./pkce.js";
 export { BASE_URL_ENV } from "./discovery.js";
