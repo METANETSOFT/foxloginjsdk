@@ -187,15 +187,16 @@ test("google: start URL, redirect handling with state check, country step", asyn
     "/v1/client/app": { body: { id: "app_1", name: "A", region: "EU", sign_in: { password: true, email_code: false }, providers: { google: { enabled: true } }, user_fields: { fields: {}, custom: [] }, country_restriction: { mode: "all", countries: [] } } },
   });
   const fox = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f });
-  const url = new URL(fox.googleSignInUrl({ redirectUri: "https://a.example/cb", country: "TR" }));
+  const challenge = "d".repeat(43); // PKCE-shaped (fox-operations#3966): base64url, 43 chars
+  const url = new URL(fox.googleSignInUrl({ redirectUri: "https://a.example/cb", country: "TR", state: "s1", codeChallenge: challenge }));
   assert.equal(url.origin + url.pathname, "https://eu.auth.foxlogin.app/v1/oauth/google/start");
   assert.equal(url.searchParams.get("publishable_key"), "pk_live_eu_x");
-  fox.signInWithGoogle({ redirectUri: "https://a.example/cb" });
+  await fox.signInWithGoogle({ redirectUri: "https://a.example/cb" });
   const state = new URL(assigned).searchParams.get("state");
   assert.ok(state && state.length >= 16);
   assert.equal(await fox.handleRedirect("https://a.example/cb"), null);
   await assert.rejects(fox.handleRedirect(`https://a.example/cb?fox_code=fx1&state=other`), (e) => e.code === "invalid_state");
-  fox.signInWithGoogle({ redirectUri: "https://a.example/cb" });
+  await fox.signInWithGoogle({ redirectUri: "https://a.example/cb" });
   const s2 = new URL(assigned).searchParams.get("state");
   const r = await fox.handleRedirect(`https://a.example/cb?fox_code=fx1&state=${s2}`);
   assert.equal(r.status, "signed_in");

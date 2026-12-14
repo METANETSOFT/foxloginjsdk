@@ -140,16 +140,20 @@ export class FoxLogin extends FoxLoginFrontend {
    * The URL that starts Google sign-in. `redirectUri` must be one of the application's
    * redirect URLs. Fox Login picks the Google app itself (its own, or the application's own
    * when set up in the dashboard), so this URL is the same in both modes.
+   *
+   * PKCE (fox-operations#3966): `codeChallenge` (from `createPkce`) is required; use
+   * `signInWithGoogle` instead unless you manage the verifier yourself.
    */
-  googleSignInUrl(input: { redirectUri: string; state?: string; country?: string }): string {
+  googleSignInUrl(input: { redirectUri: string; state: string; codeChallenge: string; country?: string }): string {
     return social.googleSignInUrl(this, input);
   }
 
   /**
-   * Browser: sends the user to Google. A random `state` is kept in sessionStorage and checked
-   * by `handleRedirect` when the browser comes back to `redirectUri`.
+   * Browser: sends the user to Google. A random `state` and a fresh PKCE pair are kept in
+   * sessionStorage and checked/sent by `handleRedirect` when the browser comes back to
+   * `redirectUri`.
    */
-  signInWithGoogle(input: { redirectUri: string; country?: string }): void {
+  signInWithGoogle(input: { redirectUri: string; country?: string }): Promise<void> {
     return social.signInWithGoogle(this, input);
   }
 
@@ -157,16 +161,20 @@ export class FoxLogin extends FoxLoginFrontend {
    * The URL that starts sign-in with Google, Microsoft, GitHub or Apple. The provider must be
    * on for the application; `redirectUri` must be one of its redirect URLs. The browser comes
    * back the same way for every provider: handle it with `handleRedirect`.
+   *
+   * PKCE (fox-operations#3966): `codeChallenge` (from `createPkce`) is required; use
+   * `signInWithProvider` instead unless you manage the verifier yourself.
    */
-  oauthSignInUrl(input: { provider: SocialProvider; redirectUri: string; state?: string; country?: string }): string {
+  oauthSignInUrl(input: { provider: SocialProvider; redirectUri: string; state: string; codeChallenge: string; country?: string }): string {
     return social.oauthSignInUrl(this, input);
   }
 
   /**
-   * Browser: sends the user to the provider. A random `state` is kept in sessionStorage and
-   * checked by `handleRedirect` when the browser comes back to `redirectUri`.
+   * Browser: sends the user to the provider. A random `state` and a fresh PKCE pair are
+   * kept in sessionStorage and checked/sent by `handleRedirect` when the browser comes
+   * back to `redirectUri`.
    */
-  signInWithProvider(input: { provider: SocialProvider; redirectUri: string; country?: string }): void {
+  signInWithProvider(input: { provider: SocialProvider; redirectUri: string; country?: string }): Promise<void> {
     return social.signInWithProvider(this, input);
   }
 
