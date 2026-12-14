@@ -15,6 +15,7 @@
 //   foxlogin/frontend/hosted       the hosted sign-in pages
 //   foxlogin/frontend/invitations  invitation links
 //   foxlogin/frontend/identifiers  the user's emails, phones and usernames (add, change, delete)
+//   foxlogin/frontend/profile-phone  the sign-in phone, proved with a texted code and a fresh proof
 // `FoxLogin` from "foxlogin" (or "foxlogin/frontend/all") is the same client with every
 // feature as a method.
 export { FoxLoginFrontend, memoryStorage, localStorageStorage, regionFromPublishableKey } from "./client.js";
