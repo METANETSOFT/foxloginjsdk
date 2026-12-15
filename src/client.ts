@@ -1001,6 +1001,9 @@ export class FoxLoginFrontend {
    * The signed-in user changes their own details: `name` and the application's user fields
    * marked "user can edit". `null` (or "") removes a value unless the field is required.
    * Errors: field_not_editable, missing_field, invalid_field, field_taken (see `details.field`).
+   * Sign-in identifiers (email, phone, username) are refused with `409
+   * identifier_change_2fa_required` (`details.field`, `details.factors`, `details.steps`):
+   * change them with `startIdentifierChange` (a strong factor, then a code to the new value).
    */
   async updateProfile(input: { name?: string | null; profile?: Record<string, unknown> }): Promise<User> {
     const u = await this.authedAny<User>("client.profile.update", input);

@@ -390,14 +390,19 @@ export class FoxLogin extends FoxLoginFrontend {
 
   /**
    * Starts adding, changing or deleting an email, phone or username (see
-   * `foxlogin/frontend/identifiers`). Needs a strong factor on the account (`403
-   * strong_factor_required`) except for the first email or phone of an account without one.
+   * `foxlogin/frontend/identifiers`). Steps: `factor` then `new_code` (email, phone), `factor`
+   * only for a delete or a username; no code goes to the old value. Needs a strong factor on
+   * the account (`403 strong_factor_required`) except for the first email or phone of an
+   * account without a verified channel.
    */
   startIdentifierChange(input: { action: "add" | "change" | "delete"; kind: IdentifierKind; identifierId?: string; value?: string }): Promise<IdentifierChange> {
     return identifiers.startIdentifierChange(this, input);
   }
 
-  /** The `old_code` step of an identifier change. */
+  /**
+   * The legacy `old_code` step of an identifier change.
+   * @deprecated Only changes started before 2026-12-15 carry an `old_code` step.
+   */
   submitOldCode(changeId: string, code: string): Promise<IdentifierChange> {
     return identifiers.submitOldCode(this, changeId, code);
   }
@@ -448,21 +453,29 @@ export class FoxLogin extends FoxLoginFrontend {
   }
 
   /**
-   * Starts proving a new sign-in phone (`profile.phone`, the number SMS sign-in texts a code
-   * to): a fresh proof of the user (`stepUp()` first if needed), then a code texted to the
-   * number. `updateProfile({ profile: { phone } })` refuses this field with `409
-   * phone_requires_verification` while the application offers SMS sign-in — use this instead.
+   * Starts proving a new sign-in phone with the `client.profile.phone.*` operations.
+   * @deprecated The server has no `client.profile.phone.*` operations: the sign-in phone
+   * changes through the identifier change flow (a strong factor, then a code to the new
+   * number). Use `startIdentifierChange({ action: "add" | "change", kind: "phone", ... })`.
    */
   startProfilePhone(input: { phone: string }): Promise<{ status: "code_sent" }> {
     return profile_phone.startProfilePhone(this, input);
   }
 
-  /** Finishes proving the pending phone with the texted code; also needs a fresh proof. */
+  /**
+   * Finishes proving the pending phone with the texted code.
+   * @deprecated Use `startIdentifierChange({ action: "add" | "change", kind: "phone", ... })`,
+   * `submitFactor` and `confirmIdentifierChange`.
+   */
   confirmProfilePhone(input: { code: string }): Promise<User> {
     return profile_phone.confirmProfilePhone(this, input);
   }
 
-  /** Drops the sign-in phone (a fresh proof of the user; no code, there is nothing to prove). */
+  /**
+   * Drops the sign-in phone.
+   * @deprecated Use `startIdentifierChange({ action: "delete", kind: "phone", identifierId })`
+   * and `submitFactor`.
+   */
   removeProfilePhone(): Promise<User> {
     return profile_phone.removeProfilePhone(this);
   }

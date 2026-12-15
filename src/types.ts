@@ -315,7 +315,10 @@ export interface StepUpResult {
 
 /** The step of an identifier change. */
 export interface IdentifierChangeStep {
-  /** `old_code`: the code sent to the value being changed; `factor`: TOTP, passkey or recovery code; `new_code`: the code sent to the new value. */
+  /**
+   * `factor`: TOTP, passkey or recovery code; `new_code`: the code sent to the new value (email,
+   * phone). `old_code` appears only on legacy changes started before 2026-12-15.
+   */
   step: "old_code" | "factor" | "new_code" | (string & {});
   done: boolean;
 }

@@ -49,7 +49,8 @@ export async function change(fox: FoxLogin): Promise<IdentifierChange> {
   const list = await listIdentifiers(fox);
   if (!list.factors.totp) throw new Error("enable an authenticator app first");
   const c = await startIdentifierChange(fox, { action: "change", kind: "email", identifierId: list.identifiers[0]!.id, value: "new@b.com" });
-  await fox.submitOldCode(c.id, "111111");
+  // c.steps: factor, then new_code. submitOldCode is deprecated (legacy changes only) but still typed.
+  if (c.steps.some((s) => s.step === "old_code")) await fox.submitOldCode(c.id, "111111");
   await submitFactor(fox, c.id, { totp: "222222" });
   await fox.submitFactor(c.id, { recoveryCode: "abcd-efgh" });
   await fox.confirmIdentifierChange(c.id, { code: "333333" });
@@ -60,6 +61,7 @@ export async function change(fox: FoxLogin): Promise<IdentifierChange> {
 }
 
 export const code: ErrorCode = ErrorCodes.strongFactorRequired;
+export const code2fa: ErrorCode = ErrorCodes.identifierChange2faRequired;
 export const kind: "email" | "phone" | "username" = identifierKind("ece").kind;
 
 export async function server(admin: FoxLoginAdmin): Promise<boolean> {

@@ -30,7 +30,7 @@ only the ones the application uses; a bundler leaves the others out (`sideEffect
 | `foxlogin/frontend/sms` | `sendSmsCode`, `signInWithSms` |
 | `foxlogin/frontend/hosted` | `signInWithHostedPage`, `handleHostedRedirect`, `hostedSignOutUrl`, … |
 | `foxlogin/frontend/invitations` | `lookupInvitation`, `acceptInvitation` |
-| `foxlogin/frontend/identifiers` | `listIdentifiers`, `startIdentifierChange`, `submitOldCode`, `submitFactor`, `confirmIdentifierChange`, `resendIdentifierChangeCode`, `cancelIdentifierChange`, `makeIdentifierPrimary`, `disputeIdentifierChange`, `restoreIdentifierDispute` |
+| `foxlogin/frontend/identifiers` | `listIdentifiers`, `startIdentifierChange`, `submitFactor`, `confirmIdentifierChange`, `resendIdentifierChangeCode`, `cancelIdentifierChange`, `makeIdentifierPrimary`, `disputeIdentifierChange`, `restoreIdentifierDispute`, `submitOldCode` (deprecated) |
 
 ```ts
 // Browser
@@ -168,8 +168,7 @@ sent to it.
 ```ts
 const { identifiers, factors, frozen } = await fox.listIdentifiers();
 const c = await fox.startIdentifierChange({ action: "change", kind: "email", identifierId: identifiers[0].id, value: "new@anka.com" });
-// c.steps: old_code (sent to the old value now), factor, new_code (sent once the others are done)
-await fox.submitOldCode(c.id, codeFromOldAddress);
+// c.steps: factor, then new_code (sent to the new value once the factor is done). No code goes to the old value.
 await fox.submitFactor(c.id, { totp: "123456" });           // or { recoveryCode }, or verifyIdentifierChangeWithPasskey(c.id)
 await fox.confirmIdentifierChange(c.id, { code: codeFromNewAddress }); // { user, identifiers }
 await fox.makeIdentifierPrimary(identifierId);
@@ -179,8 +178,17 @@ After a change the old value is held for a while (7 days for email and phone, 30
 username), codes and links sent to it stop working, and it gets a notice with a dispute link:
 `disputeIdentifierChange({ token })` freezes the account's identifier changes (`423
 identifiers_frozen`) and `restoreIdentifierDispute(disputeId, { totp })` puts the old value back.
-Profile updates can no longer change an email, phone or username:
-`409 identifier_change_required`.
+A delete, or a username add / change, needs only the factor. (`submitOldCode` is deprecated: only
+changes started before 2026-12-15 carry an `old_code` step.)
+
+`updateProfile` can no longer change an email, phone or username: `409
+identifier_change_2fa_required` with `details.field`, `details.factors` (the strong factors the
+account has; empty means set one up first) and `details.steps` (`["factor", "new_code"]`). The
+same goes for the sign-in phone: `startIdentifierChange({ action: "add" | "change" | "delete",
+kind: "phone", ... })`. `foxlogin/frontend/profile-phone` (`startProfilePhone`,
+`confirmProfilePhone`, `removeProfilePhone`) is deprecated. The Management API
+`users.update` still answers `409 identifier_change_required`; the owner changes identifiers
+directly with `users.identifiers` (no codes, no 2FA).
 
 ### Check input before sending
 
