@@ -185,8 +185,7 @@ changes started before 2026-12-15 carry an `old_code` step.)
 identifier_change_2fa_required` with `details.field`, `details.factors` (the strong factors the
 account has; empty means set one up first) and `details.steps` (`["factor", "new_code"]`). The
 same goes for the sign-in phone: `startIdentifierChange({ action: "add" | "change" | "delete",
-kind: "phone", ... })`. `foxlogin/frontend/profile-phone` (`startProfilePhone`,
-`confirmProfilePhone`, `removeProfilePhone`) is deprecated. The Management API
+kind: "phone", ... })`. The Management API
 `users.update` still answers `409 identifier_change_required`; the owner changes identifiers
 directly with `users.identifiers` (no codes, no 2FA).
 

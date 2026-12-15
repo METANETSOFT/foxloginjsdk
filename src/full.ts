@@ -9,7 +9,6 @@ import * as passkeys from "./passkeys.js";
 import * as hosted from "./hosted.js";
 import * as invitations from "./invitations.js";
 import * as identifiers from "./identifiers.js";
-import * as profile_phone from "./profile-phone.js";
 import type { HostedPage } from "./client.js";
 import type { User, SignInResult, Passkey, PasskeyChallenge, InvitationInfo, SocialProvider, StepUpResult, LinkRequired, MagicLinkResult, RedirectResult, Identifier, IdentifierChange, IdentifierKind, IdentifierList, StrongFactor } from "./types.js";
 
@@ -450,33 +449,5 @@ export class FoxLogin extends FoxLoginFrontend {
   /** Restores the old value after a dispute with a strong factor the account had before the change. */
   restoreIdentifierDispute(disputeId: string, factor: StrongFactor): Promise<{ user: User; identifiers: Identifier[] }> {
     return identifiers.restoreIdentifierDispute(this, disputeId, factor);
-  }
-
-  /**
-   * Starts proving a new sign-in phone with the `client.profile.phone.*` operations.
-   * @deprecated The server has no `client.profile.phone.*` operations: the sign-in phone
-   * changes through the identifier change flow (a strong factor, then a code to the new
-   * number). Use `startIdentifierChange({ action: "add" | "change", kind: "phone", ... })`.
-   */
-  startProfilePhone(input: { phone: string }): Promise<{ status: "code_sent" }> {
-    return profile_phone.startProfilePhone(this, input);
-  }
-
-  /**
-   * Finishes proving the pending phone with the texted code.
-   * @deprecated Use `startIdentifierChange({ action: "add" | "change", kind: "phone", ... })`,
-   * `submitFactor` and `confirmIdentifierChange`.
-   */
-  confirmProfilePhone(input: { code: string }): Promise<User> {
-    return profile_phone.confirmProfilePhone(this, input);
-  }
-
-  /**
-   * Drops the sign-in phone.
-   * @deprecated Use `startIdentifierChange({ action: "delete", kind: "phone", identifierId })`
-   * and `submitFactor`.
-   */
-  removeProfilePhone(): Promise<User> {
-    return profile_phone.removeProfilePhone(this);
   }
 }

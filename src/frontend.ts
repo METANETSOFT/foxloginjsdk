@@ -15,7 +15,6 @@
 //   foxlogin/frontend/hosted       the hosted sign-in pages
 //   foxlogin/frontend/invitations  invitation links
 //   foxlogin/frontend/identifiers  the user's emails, phones and usernames (add, change, delete)
-//   foxlogin/frontend/profile-phone  deprecated: the sign-in phone changes with foxlogin/frontend/identifiers
 // `FoxLogin` from "foxlogin" (or "foxlogin/frontend/all") is the same client with every
 // feature as a method.
 export { FoxLoginFrontend, memoryStorage, localStorageStorage, regionFromPublishableKey, storageKeyForKey } from "./client.js";

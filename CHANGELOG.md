@@ -20,9 +20,9 @@ The server changed how an end user changes their own email, phone or username:
   identifier_change_required`, and the owner changes identifiers directly with
   `users.identifiers` (no codes, no 2FA).
 - `foxlogin/frontend/profile-phone` (`startProfilePhone`, `confirmProfilePhone`,
-  `removeProfilePhone`) is **deprecated**: the server has no `client.profile.phone.*`
-  operations; the sign-in phone changes with `startIdentifierChange({ action: "add" | "change" |
-  "delete", kind: "phone", ... })`. The exports stay for compatibility.
+  `removeProfilePhone`) and the `client.profile.phone.*` operations are removed (never in a
+  release): the server has no such routes; the sign-in phone changes with
+  `startIdentifierChange({ action: "add" | "change" | "delete", kind: "phone", ... })`.
 
 ### Security fix (fox-operations#3960): `applicationId` is required by default
 
