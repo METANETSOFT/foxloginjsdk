@@ -9,7 +9,7 @@ import * as fy from "../dist/fastify.js";
 import { tokens } from "./adapter-helpers.js";
 
 const { jwks, sign } = await tokens();
-const opts = { jwks };
+const opts = { jwks, multiApp: true };
 
 test("express: requireAuth answers 401 or sets req.foxUser; optionalAuth goes on", async () => {
   const app = express();
