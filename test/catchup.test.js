@@ -157,7 +157,7 @@ test("social sign-in: link_required comes back as a result and is finished with 
     "/v1/client/oauth/complete": { body: { status: "link_required", ticket: "fxc_2", region: "tr" } },
   });
   const fox = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f, regionHosts: hosts });
-  fox.signInWithProvider({ provider: "github", redirectUri: "https://a.example/cb" });
+  await fox.signInWithProvider({ provider: "github", redirectUri: "https://a.example/cb" });
   const state = new URL(b.nav.assigned).searchParams.get("state");
   const r = await fox.handleRedirect(`https://a.example/cb?fox_status=link_required&fox_ticket=fxc_1&fox_region=tr&state=${state}`);
   assert.deepEqual(r, { status: "link_required", ticket: "fxc_1", region: "tr" });

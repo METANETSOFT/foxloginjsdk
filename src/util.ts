@@ -7,3 +7,6 @@ export function randomState(): string {
 
 /** sessionStorage key of the social sign-in state. */
 export const STATE_KEY = "foxlogin:google_state";
+
+/** sessionStorage key of the social sign-in PKCE code_verifier (fox-operations#3966). */
+export const VERIFIER_KEY = "foxlogin:oauth_verifier";

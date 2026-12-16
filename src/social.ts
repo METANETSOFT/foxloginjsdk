@@ -2,53 +2,81 @@
 import type { FoxLoginFrontend } from "./client.js";
 import { FoxLoginError } from "./errors.js";
 import { normalizePhone } from "./validate.js";
-import { randomState, STATE_KEY } from "./util.js";
+import { randomState, STATE_KEY, VERIFIER_KEY } from "./util.js";
+import { createPkce } from "./pkce.js";
 import type { Session, SignInResult, MfaRequired, SocialProvider, LinkRequired, RedirectResult } from "./types.js";
 
 /**
  * The URL that starts Google sign-in. `redirectUri` must be one of the application's
  * redirect URLs. Fox Login picks the Google app itself (its own, or the application's own
  * when set up in the dashboard), so this URL is the same in both modes.
+ *
+ * PKCE (fox-operations#3966): `codeChallenge` (from `createPkce`, S256) is required. The
+ * server refuses `/oauth/google/start` without it; `signInWithGoogle` generates and keeps
+ * the pair itself, so only call this directly when you manage the verifier yourself.
  */
-export function googleSignInUrl(fox: FoxLoginFrontend, input: { redirectUri: string; state?: string; country?: string }): string {
-  const q = new URLSearchParams({ publishable_key: fox.key, redirect_uri: input.redirectUri });
-  if (input.state) q.set("state", input.state);
+export function googleSignInUrl(fox: FoxLoginFrontend, input: { redirectUri: string; state: string; codeChallenge: string; country?: string }): string {
+  const q = new URLSearchParams({
+    publishable_key: fox.key,
+    redirect_uri: input.redirectUri,
+    state: input.state,
+    code_challenge: input.codeChallenge,
+    code_challenge_method: "S256",
+  });
   if (input.country) q.set("country", input.country);
   return fox.urlNow("oauth.google.start", {}, q);
 }
 
 /**
- * Browser: sends the user to Google. A random `state` is kept in sessionStorage and checked
- * by `handleRedirect` when the browser comes back to `redirectUri`.
+ * Browser: sends the user to Google. A random `state` and a fresh PKCE pair (`createPkce`)
+ * are kept in sessionStorage: `handleRedirect` checks `state` and sends `codeVerifier` at
+ * exchange time.
  */
-export function signInWithGoogle(fox: FoxLoginFrontend, input: { redirectUri: string; country?: string }): void {
-  signInWithProvider(fox, { ...input, provider: "google" });
+export async function signInWithGoogle(fox: FoxLoginFrontend, input: { redirectUri: string; country?: string }): Promise<void> {
+  return signInWithProvider(fox, { ...input, provider: "google" });
 }
 
 /**
  * The URL that starts sign-in with Google, Microsoft, GitHub or Apple. The provider must be
  * on for the application; `redirectUri` must be one of its redirect URLs. The browser comes
  * back the same way for every provider: handle it with `handleRedirect`.
+ *
+ * PKCE (fox-operations#3966): `codeChallenge` (from `createPkce`, S256) is required. The
+ * server refuses `/oauth/{provider}/start` without it, since otherwise the `fox_code` this
+ * flow ends with could be redeemed by anyone who merely saw the redirect URL (a login-CSRF:
+ * an attacker completes their own sign-in and sends the victim the resulting `fox_code`
+ * redirect, who ends up signed into the attacker's account). `signInWithProvider` generates
+ * and keeps the pair itself; only call this directly when you manage the verifier yourself.
  */
-export function oauthSignInUrl(fox: FoxLoginFrontend, input: { provider: SocialProvider; redirectUri: string; state?: string; country?: string }): string {
-  const q = new URLSearchParams({ publishable_key: fox.key, redirect_uri: input.redirectUri });
-  if (input.state) q.set("state", input.state);
+export function oauthSignInUrl(fox: FoxLoginFrontend, input: { provider: SocialProvider; redirectUri: string; state: string; codeChallenge: string; country?: string }): string {
+  const q = new URLSearchParams({
+    publishable_key: fox.key,
+    redirect_uri: input.redirectUri,
+    state: input.state,
+    code_challenge: input.codeChallenge,
+    code_challenge_method: "S256",
+  });
   if (input.country) q.set("country", input.country);
   return fox.urlNow("oauth.start", { provider: input.provider }, q);
 }
 
 /**
- * Browser: sends the user to the provider. A random `state` is kept in sessionStorage and
- * checked by `handleRedirect` when the browser comes back to `redirectUri`.
+ * Browser: sends the user to the provider. A random `state` and a fresh PKCE pair
+ * (`createPkce`) are kept in sessionStorage: `handleRedirect` checks `state` when the
+ * browser comes back to `redirectUri`, and sends `codeVerifier` at exchange time so the
+ * resulting `fox_code` can only be redeemed by the same browser that started the flow.
  */
-export function signInWithProvider(fox: FoxLoginFrontend, input: { provider: SocialProvider; redirectUri: string; country?: string }): void {
+export async function signInWithProvider(fox: FoxLoginFrontend, input: { provider: SocialProvider; redirectUri: string; country?: string }): Promise<void> {
   const state = randomState();
+  const { codeVerifier, codeChallenge } = await createPkce();
   try {
     globalThis.sessionStorage?.setItem(STATE_KEY, state);
+    globalThis.sessionStorage?.setItem(VERIFIER_KEY, codeVerifier);
   } catch {
-    /* storage blocked: the state check is skipped */
+    /* storage blocked: handleRedirect's state/verifier check is skipped; the server
+     * still enforces code_challenge/code_verifier, it just can't be satisfied here. */
   }
-  globalThis.location.assign(oauthSignInUrl(fox, { ...input, state }));
+  globalThis.location.assign(oauthSignInUrl(fox, { ...input, state, codeChallenge }));
 }
 
 /**
@@ -91,11 +119,15 @@ export async function handleRedirect(fox: FoxLoginFrontend, url: string = global
   const q = u.searchParams;
   if (!q.has("fox_code") && !q.has("fox_status") && !q.has("fox_error")) return null;
   let expected: string | null = null;
+  let verifier: string | null = null;
   try {
     expected = globalThis.sessionStorage?.getItem(STATE_KEY) ?? null;
+    verifier = globalThis.sessionStorage?.getItem(VERIFIER_KEY) ?? null;
     globalThis.sessionStorage?.removeItem(STATE_KEY);
+    globalThis.sessionStorage?.removeItem(VERIFIER_KEY);
   } catch {
     expected = null;
+    verifier = null;
   }
   if (expected && q.get("state") !== expected) {
     throw new FoxLoginError({ status: 400, code: "invalid_state", message: "The sign-in did not start in this browser. Start again.", retryable: false });
@@ -108,8 +140,10 @@ export async function handleRedirect(fox: FoxLoginFrontend, url: string = global
   }
   if (q.get("fox_status") === "link_required") return { status: "link_required", ticket: q.get("fox_ticket") ?? "", region: q.get("fox_region") };
   // The code was issued by the user's region (`fox_region`), which may not be the entry one.
+  // code_verifier (fox-operations#3966): proves this browser is the one that started the
+  // flow and received the matching code_challenge; without it the server refuses the code.
   const region = q.get("fox_region");
-  return fox.completeSignIn("client.oauth.token", { code: q.get("fox_code") }, region ? await fox.hostOf(region) : undefined);
+  return fox.completeSignIn("client.oauth.token", { code: q.get("fox_code"), code_verifier: verifier }, region ? await fox.hostOf(region) : undefined);
 }
 
 /**

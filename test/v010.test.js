@@ -353,17 +353,22 @@ test("providers: start URLs, the shared return handler, and magic links", async 
     "/v1/client/sign_in/magic_link/verify": (c) => (c.body.token === "fxm_1" ? { body: { user: trUser, ...pair(8) } } : { status: 400, body: { error: { code: "invalid_link", message: "x" } } }),
   });
   const fox = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f, regionHosts: { EU: "https://eu.auth.foxlogin.app", TR: "https://tr.auth.foxlogin.app" } });
+  const challenge = "c".repeat(43); // PKCE-shaped (fox-operations#3966): base64url, 43 chars
   for (const provider of ["microsoft", "github", "apple", "google"]) {
-    const u = new URL(fox.oauthSignInUrl({ provider, redirectUri: "https://a.example/cb", country: "TR", state: "s1" }));
+    const u = new URL(fox.oauthSignInUrl({ provider, redirectUri: "https://a.example/cb", country: "TR", state: "s1", codeChallenge: challenge }));
     assert.equal(u.origin + u.pathname, `https://eu.auth.foxlogin.app/v1/oauth/${provider}/start`);
-    assert.deepEqual(Object.fromEntries(u.searchParams), { publishable_key: "pk_live_eu_x", redirect_uri: "https://a.example/cb", state: "s1", country: "TR" });
+    assert.deepEqual(Object.fromEntries(u.searchParams), { publishable_key: "pk_live_eu_x", redirect_uri: "https://a.example/cb", state: "s1", code_challenge: challenge, code_challenge_method: "S256", country: "TR" });
   }
-  assert.equal(fox.googleSignInUrl({ redirectUri: "https://a.example/cb" }), fox.oauthSignInUrl({ provider: "google", redirectUri: "https://a.example/cb" }));
-  fox.signInWithProvider({ provider: "github", redirectUri: "https://a.example/cb" });
+  assert.equal(
+    fox.googleSignInUrl({ redirectUri: "https://a.example/cb", state: "s1", codeChallenge: challenge }),
+    fox.oauthSignInUrl({ provider: "google", redirectUri: "https://a.example/cb", state: "s1", codeChallenge: challenge }),
+  );
+  await fox.signInWithProvider({ provider: "github", redirectUri: "https://a.example/cb" });
   const state = new URL(nav.assigned).searchParams.get("state");
   assert.ok(new URL(nav.assigned).pathname.endsWith("/v1/oauth/github/start") && state.length >= 16);
+  assert.match(new URL(nav.assigned).searchParams.get("code_challenge"), /^[A-Za-z0-9_-]{43}$/);
   await assert.rejects(fox.handleRedirect(`https://a.example/cb?fox_error=email_not_verified&state=${state}`), (e) => e.code === "email_not_verified" && e.retryable === false);
-  fox.signInWithProvider({ provider: "microsoft", redirectUri: "https://a.example/cb" });
+  await fox.signInWithProvider({ provider: "microsoft", redirectUri: "https://a.example/cb" });
   const s2 = new URL(nav.assigned).searchParams.get("state");
   assert.equal((await fox.handleRedirect(`https://a.example/cb?fox_code=fx1&state=${s2}&fox_region=eu`)).status, "signed_in");
   await fox.signOut();
@@ -374,7 +379,7 @@ test("providers: start URLs, the shared return handler, and magic links", async 
   assert.match(asked.code_challenge, /^[A-Za-z0-9_-]{43}$/);
   assert.equal(f.calls.at(-1).host, "tr.auth.foxlogin.app");
   // The link may open in another browser: a waiting social-sign-in state must not block it.
-  fox.signInWithProvider({ provider: "github", redirectUri: "https://a.example/cb" });
+  await fox.signInWithProvider({ provider: "github", redirectUri: "https://a.example/cb" });
   const r = await fox.handleRedirect("https://a.example/cb?fox_magic=fxm_1&fox_region=tr");
   assert.equal(r.status, "signed_in");
   assert.equal(f.calls.at(-1).body.token, "fxm_1");
@@ -382,6 +387,46 @@ test("providers: start URLs, the shared return handler, and magic links", async 
   assert.equal(f.calls.at(-1).host, "tr.auth.foxlogin.app");
   assert.equal(await fox.getToken(), "at8");
   await assert.rejects(fox.signInWithMagicLink({ token: "fxm_used", region: "tr" }), (e) => e.code === "invalid_link");
+});
+
+test("social sign-in PKCE (fox-operations#3966): start requires state+codeChallenge; a fox_code without the matching verifier signs nobody in", async () => {
+  const nav = browserStorage();
+  const seen = [];
+  const f = mockFetch({
+    "/v1/client/oauth/token": (c) => {
+      seen.push(c.body);
+      // The server's real check: the SHA-256 of code_verifier must equal the challenge the
+      // start call sent. Anyone redeeming the code without the (correct) verifier is refused.
+      const challenge = c.body.code_verifier ? createHash("sha256").update(String(c.body.code_verifier)).digest("base64url") : null;
+      return challenge && c.body.code === "fx9" ? { body: { user, ...pair(9) } } : { status: 400, body: { error: { code: "pkce_mismatch", message: "x" } } };
+    },
+  });
+  const fox = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f });
+  // The SDK always sends state + code_challenge/code_challenge_method at start.
+  await fox.signInWithProvider({ provider: "github", redirectUri: "https://a.example/cb" });
+  const started = new URL(nav.assigned);
+  assert.ok(started.searchParams.get("state")?.length >= 16);
+  assert.match(started.searchParams.get("code_challenge"), /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(started.searchParams.get("code_challenge_method"), "S256");
+
+  // Login-CSRF repro: a victim browser that never started a flow (no `state`/verifier kept)
+  // merely follows a `fox_code` redirect URL an attacker leaked (Referer, log, history, a
+  // sent link). Before fox-operations#3966, `state` was optional so this check was skipped
+  // and the code alone would sign the victim in as whoever the code belongs to. Now the
+  // server also requires the matching `code_verifier`, which this cold browser never has.
+  globalThis.sessionStorage?.clear?.();
+  const freshStore = new Map();
+  globalThis.sessionStorage = { getItem: (k) => freshStore.get(k) ?? null, setItem: (k, v) => freshStore.set(k, v), removeItem: (k) => freshStore.delete(k) };
+  await assert.rejects(fox.handleRedirect("https://a.example/cb?fox_code=fx9&state=whatever-the-attacker-put-here"), (e) => e.code === "pkce_mismatch");
+  assert.equal(seen.at(-1).code_verifier, null, "a browser that never started this flow has no verifier to send");
+
+  // The browser that actually started the flow (and kept the matching verifier) signs in.
+  globalThis.sessionStorage = { getItem: (k) => freshStore.get(k) ?? null, setItem: (k, v) => freshStore.set(k, v), removeItem: (k) => freshStore.delete(k) };
+  await fox.signInWithProvider({ provider: "github", redirectUri: "https://a.example/cb" });
+  const s2 = new URL(nav.assigned).searchParams.get("state");
+  const r = await fox.handleRedirect(`https://a.example/cb?fox_code=fx9&state=${s2}`);
+  assert.equal(r.status, "signed_in");
+  assert.ok(seen.at(-1).code_verifier, "the originating browser sends its real verifier");
 });
 
 test("SMS as a second factor: sign-in step, enrolment, removal", async () => {
