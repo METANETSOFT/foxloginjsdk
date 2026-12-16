@@ -28,11 +28,12 @@ test("region comes from the publishable key", () => {
   assert.throws(() => regionFromPublishableKey("pk_live_abc"), FoxLoginError);
 });
 
-test("region codes with digits (usr_eu1_…) are read as well as two-letter ones (usr_eu_…)", () => {
-  assert.equal(regionFromPublishableKey("pk_live_eu1_abc"), "eu1");
-  assert.equal(new FoxLogin({ publishableKey: "pk_live_eu1_x" }).baseUrl, "https://eu1.auth.foxlogin.app");
+test("a server number after the region (usr_eu1_…) is read as the region (eu), like usr_eu_…", () => {
+  assert.equal(regionFromPublishableKey("pk_live_eu1_abc"), "eu");
+  assert.equal(new FoxLogin({ publishableKey: "pk_live_eu1_x" }).baseUrl, "https://eu.auth.foxlogin.app");
   const fox = new FoxLogin({ publishableKey: "pk_live_eu_x" });
-  assert.equal(fox.accountRegion({ user: { id: "usr_eu1_8f2c91a7" }, access_token: "opaque" }), "EU1");
+  assert.equal(fox.accountRegion({ user: { id: "usr_eu1_8f2c91a7" }, access_token: "opaque" }), "EU");
+  assert.equal(fox.accountRegion({ user: { id: "usr_tr12_8f2c91a7" }, access_token: "opaque" }), "TR");
   assert.equal(fox.accountRegion({ user: { id: "usr_eu_8f2c91a7" }, access_token: "opaque" }), "EU");
   assert.equal(fox.accountRegion({ user: { id: "usr_1x_8f2c91a7" }, access_token: "opaque" }), null);
 });

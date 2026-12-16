@@ -134,7 +134,7 @@ function channelFor(name: string): { postMessage(m: unknown): void; close(): voi
 
 /** `pk_live_eu_…` → `eu`. */
 export function regionFromPublishableKey(key: string): string {
-  const m = /^pk_(?:live|test)_([a-z][a-z0-9]{1,7})_/.exec(key);
+  const m = /^pk_(?:live|test)_([a-z]{2,8})[0-9]*_/.exec(key);
   if (!m?.[1]) {
     throw new FoxLoginError({ status: 0, code: "invalid_publishable_key", message: "The publishable key must look like pk_live_<region>_…" });
   }
@@ -155,10 +155,11 @@ export function regionFromPublishableKey(key: string): string {
 /** The hosted pages Fox Login serves for an application. */
 export type HostedPage = "sign-in" | "sign-up" | "reset-password";
 
-/** `prt_tr_…`, `fit_eu_…`, `usr_eu1_…` → `TR`, `EU`, `EU1` (a region code is 2–8 lowercase letters or
- *  digits, starting with a letter); null when the token names no region. */
+/** `prt_tr_…`, `fit_eu_…`, `usr_eu1_…` → `TR`, `EU`, `EU`: the region is the leading lowercase
+ *  letters (2–8); digits after them are the server number (`eu1` = server 1 of region `eu`).
+ *  Null when the token names no region. */
 function regionOfToken(token: string, prefix: string): string | null {
-  const m = new RegExp(`^${prefix}_([a-z][a-z0-9]{1,7})_`).exec(token);
+  const m = new RegExp(`^${prefix}_([a-z]{2,8})[0-9]*_`).exec(token);
   return m?.[1] ? m[1].toUpperCase() : null;
 }
 
@@ -272,7 +273,7 @@ export class FoxLoginFrontend {
       store: this.storage,
     });
     this.storageKey = storageKeyForKey(opts.publishableKey);
-    this.entryRegion = (/^pk_(?:live|test)_([a-z][a-z0-9]{1,7})_/.exec(opts.publishableKey)?.[1] ?? "").toUpperCase();
+    this.entryRegion = (/^pk_(?:live|test)_([a-z]{2,8})[0-9]*_/.exec(opts.publishableKey)?.[1] ?? "").toUpperCase();
     this.hostOverrides = Object.fromEntries(Object.entries(opts.regionHosts ?? {}).map(([k, v]) => [k.toUpperCase(), v.replace(/\/$/, "")]));
     this.loaded = this.load();
     this.listenAcrossTabs();
