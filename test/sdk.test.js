@@ -10,6 +10,7 @@ const pair = (n) => ({ session_id: "ses_1", access_token: `at${n}`, refresh_toke
 function mockFetch(routes) {
   const calls = [];
   const fn = async (url, init) => {
+    if (new URL(url).pathname === "/.well-known/foxlogin-configuration") return new Response("{}", { status: 404 }); // a server without discovery: the built-ins
     const path = new URL(url).pathname;
     calls.push({ url, path, init, body: init.body ? JSON.parse(init.body) : undefined });
     const r = routes[path];
@@ -25,6 +26,78 @@ test("region comes from the publishable key", () => {
   assert.equal(regionFromPublishableKey("pk_live_tr_abc"), "tr");
   assert.equal(new FoxLogin({ publishableKey: "pk_live_eu_x" }).baseUrl, "https://eu.auth.foxlogin.app");
   assert.throws(() => regionFromPublishableKey("pk_live_abc"), FoxLoginError);
+});
+
+test("a server number after the region (usr_eu1_…) is read as the region (eu), like usr_eu_…", () => {
+  assert.equal(regionFromPublishableKey("pk_live_eu1_abc"), "eu");
+  assert.equal(new FoxLogin({ publishableKey: "pk_live_eu1_x" }).baseUrl, "https://eu.auth.foxlogin.app");
+  const fox = new FoxLogin({ publishableKey: "pk_live_eu_x" });
+  assert.equal(fox.accountRegion({ user: { id: "usr_eu1_8f2c91a7" }, access_token: "opaque" }), "EU");
+  assert.equal(fox.accountRegion({ user: { id: "usr_tr12_8f2c91a7" }, access_token: "opaque" }), "TR");
+  assert.equal(fox.accountRegion({ user: { id: "usr_eu_8f2c91a7" }, access_token: "opaque" }), "EU");
+  assert.equal(fox.accountRegion({ user: { id: "usr_1x_8f2c91a7" }, access_token: "opaque" }), null);
+});
+
+// fox-operations#3976: cross-tab session coordination. `localStorage` is shared between "tabs"
+// (two clients backed by the same Map), as it is between real browser tabs of one origin.
+function sharedLocalStorage() {
+  const m = new Map();
+  return { get: (k) => m.get(k) ?? null, set: (k, v) => void m.set(k, v), remove: (k) => void m.delete(k) };
+}
+
+test("cross-tab: signOut in one client is reflected in another sharing the same storage (BroadcastChannel)", async () => {
+  const f = mockFetch({ "/v1/client/sign_in": { body: { user, ...pair(1) } }, "/v1/client/sign_out": { status: 204 } });
+  const storage = sharedLocalStorage();
+  // BroadcastChannel/the `storage` event are browser-only (`inBrowser()` gates the channel):
+  // a bare `document` stand-in is enough to turn them on, as the SDK's own browser detection
+  // only checks for its presence.
+  globalThis.document = {};
+  try {
+    const tabA = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f, storage });
+    await tabA.signIn({ email: "a@b.com", password: "pw" });
+    // tabB is created (and reads the already-signed-in session from the shared storage) only
+    // after tabA has a session, exactly as a second browser tab opened after sign-in would.
+    const tabB = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f, storage });
+    await tabB.ready();
+    assert.equal(tabB.state.status, "signed_in", "tabB started already signed in, from shared storage");
+    const seenB = [];
+    tabB.onChange((s) => seenB.push(s.status));
+    await tabA.signOut();
+    // The channel message is delivered asynchronously (later under load): wait for it, up to 2 s.
+    for (let waited = 0; seenB.length === 0 && waited < 2000; waited += 10) await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(seenB, ["signed_out"], "tabB's in-memory session was cleared by tabA's sign-out broadcast");
+    tabA.channel?.close();
+    tabB.channel?.close();
+  } finally {
+    delete globalThis.document;
+  }
+});
+
+test("refresh() is coordinated with navigator.locks when present: a second client sharing storage re-reads the current refresh token instead of sending a stale (already-rotated) one", async () => {
+  let refreshes = 0;
+  const f = mockFetch({
+    "/v1/client/sign_in": { body: { user, ...pair(1), expires_in: 30 } },
+    "/v1/client/token": () => {
+      refreshes += 1;
+      return { body: pair(refreshes + 1) };
+    },
+  });
+  const storage = sharedLocalStorage();
+  const tabA = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f, storage });
+  await tabA.signIn({ email: "a@b.com", password: "pw" });
+  await tabA.refresh();
+  assert.equal(refreshes, 1);
+  // A second client reads the already-rotated session from shared storage. Racing both
+  // clients' forced refreshes through the same named lock (Web Locks are keyed by name across
+  // a whole origin, which two instances in one Node process share identically to two real
+  // browser tabs) means the second to run always re-reads storage before it sends its refresh
+  // token, so neither can send the refresh token the other already rotated away — the bug
+  // this fixes (rotation makes a stale concurrent refresh end the session with 401).
+  const tabB = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f, storage });
+  await tabB.ready();
+  const [tokenA, tokenB] = await Promise.all([tabA.lockedRefresh(), tabB.lockedRefresh()]);
+  assert.ok(tokenA && tokenB, "both callers got a token: neither lost its session to the other's rotation");
+  assert.equal(refreshes, 3, "1 initial + 2 serialized-by-the-lock refreshes; no lost race, no stray fourth retry");
 });
 
 test("sign-in stores the session and sends the publishable key", async () => {
@@ -79,13 +152,43 @@ test("verifyToken accepts EdDSA tokens from the key set and rejects others", asy
   const now = Math.floor(Date.now() / 1000);
   const sign = (claims, iss = "https://api.foxlogin.app") =>
     new SignJWT(claims).setProtectedHeader({ alg: "EdDSA", kid: "eu-v1" }).setIssuer(iss).setIssuedAt(now).setExpirationTime(now + 600).setSubject("usr_eu_1").sign(privateKey);
-  const token = await sign({ rgn: "EU", app: "app_1", sid: "ses_1", labels: {} });
-  const claims = await verifyToken(token, { keys });
+  const token = await sign({ rgn: "EU", app: "app_1", aud: "app_1", sid: "ses_1", labels: {} });
+  const claims = await verifyToken(token, { keys, applicationId: "app_1" });
   assert.equal(claims.sub, "usr_eu_1");
   await assert.rejects(verifyToken(token, { keys, applicationId: "app_other" }), (e) => e.code === "wrong_application");
-  await assert.rejects(verifyToken(await sign({}, "https://evil.example"), { keys }), (e) => e.code === "invalid_token");
+  await assert.rejects(verifyToken(await sign({}, "https://evil.example"), { keys, applicationId: "app_1" }), (e) => e.code === "invalid_token");
   const none = `${Buffer.from(JSON.stringify({ alg: "none", kid: "eu-v1" })).toString("base64url")}.${Buffer.from(JSON.stringify({ sub: "x", iss: "https://api.foxlogin.app", exp: now + 600 })).toString("base64url")}.`;
-  await assert.rejects(verifyToken(none, { keys }), (e) => e.code === "invalid_token");
+  await assert.rejects(verifyToken(none, { keys, applicationId: "app_1" }), (e) => e.code === "invalid_token");
+});
+
+// fox-operations#3960: every application in a region signs with the same key, so a token
+// minted by one application must not verify for another by default.
+test("verifyToken requires applicationId by default and rejects cross-tenant tokens", async () => {
+  const { publicKey, privateKey } = await generateKeyPair("EdDSA", { crv: "Ed25519" });
+  const jwk = { ...(await exportJWK(publicKey)), kid: "eu-v1", alg: "EdDSA", use: "sig" };
+  const keys = createLocalJWKSet({ keys: [jwk] });
+  const now = Math.floor(Date.now() / 1000);
+  const sign = (claims) =>
+    new SignJWT(claims).setProtectedHeader({ alg: "EdDSA", kid: "eu-v1" }).setIssuer("https://api.foxlogin.app").setIssuedAt(now).setExpirationTime(now + 600).setSubject("usr_eu_1").sign(privateKey);
+  // A free account on the attacker's own application, with a spoofed admin label.
+  const attackerToken = await sign({ rgn: "EU", app: "app_attacker", aud: "app_attacker", sid: "ses_1", labels: { role: "admin" } });
+
+  // No applicationId and no multiApp opt-in: refused outright, not silently accepted.
+  await assert.rejects(verifyToken(attackerToken, { keys }), (e) => e.code === "missing_application_id");
+  // The victim's backend checks its own application id: refused.
+  await assert.rejects(verifyToken(attackerToken, { keys, applicationId: "app_victim" }), (e) => e.code === "wrong_application");
+  // The attacker's own application accepts its own token (expected, not a vulnerability).
+  const claims = await verifyToken(attackerToken, { keys, applicationId: "app_attacker" });
+  assert.equal(claims.sub, "usr_eu_1");
+  // A legitimate internal multi-app backend may opt out explicitly and compare itself.
+  const multiAppClaims = await verifyToken(attackerToken, { keys, multiApp: true });
+  assert.equal(multiAppClaims.aud, "app_attacker");
+
+  // A token signed before `aud` existed still verifies, falling back to `app`.
+  const legacyToken = await sign({ rgn: "EU", app: "app_legacy", sid: "ses_2", labels: {} });
+  const legacy = await verifyToken(legacyToken, { keys, applicationId: "app_legacy" });
+  assert.equal(legacy.sub, "usr_eu_1");
+  await assert.rejects(verifyToken(legacyToken, { keys, applicationId: "app_other" }), (e) => e.code === "wrong_application");
 });
 
 test("admin client sends the API key and maps 409", async () => {
@@ -156,15 +259,16 @@ test("google: start URL, redirect handling with state check, country step", asyn
     "/v1/client/app": { body: { id: "app_1", name: "A", region: "EU", sign_in: { password: true, email_code: false }, providers: { google: { enabled: true } }, user_fields: { fields: {}, custom: [] }, country_restriction: { mode: "all", countries: [] } } },
   });
   const fox = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f });
-  const url = new URL(fox.googleSignInUrl({ redirectUri: "https://a.example/cb", country: "TR" }));
+  const challenge = "d".repeat(43); // PKCE-shaped (fox-operations#3966): base64url, 43 chars
+  const url = new URL(fox.googleSignInUrl({ redirectUri: "https://a.example/cb", country: "TR", state: "s1", codeChallenge: challenge }));
   assert.equal(url.origin + url.pathname, "https://eu.auth.foxlogin.app/v1/oauth/google/start");
   assert.equal(url.searchParams.get("publishable_key"), "pk_live_eu_x");
-  fox.signInWithGoogle({ redirectUri: "https://a.example/cb" });
+  await fox.signInWithGoogle({ redirectUri: "https://a.example/cb" });
   const state = new URL(assigned).searchParams.get("state");
   assert.ok(state && state.length >= 16);
   assert.equal(await fox.handleRedirect("https://a.example/cb"), null);
   await assert.rejects(fox.handleRedirect(`https://a.example/cb?fox_code=fx1&state=other`), (e) => e.code === "invalid_state");
-  fox.signInWithGoogle({ redirectUri: "https://a.example/cb" });
+  await fox.signInWithGoogle({ redirectUri: "https://a.example/cb" });
   const s2 = new URL(assigned).searchParams.get("state");
   const r = await fox.handleRedirect(`https://a.example/cb?fox_code=fx1&state=${s2}`);
   assert.equal(r.status, "signed_in");

@@ -1,5 +1,7 @@
-export { FoxLogin, memoryStorage, localStorageStorage, regionFromPublishableKey } from "./client.js";
-export type { FoxLoginOptions, SessionStorage, AuthState, AppConfig, FieldRule } from "./client.js";
-export { FoxLoginError } from "./errors.js";
-export { isValidEmail, isValidPhone, isValidUsername, normalizePhone } from "./validate.js";
-export type { User, Session, TokenPair, SessionClaims, Region, SignInResult, MfaRequired, GoogleProfileRequired } from "./types.js";
+// foxlogin: everything for the frontend in one import (FoxLogin with every feature).
+// Prefer the split entry points:
+//   foxlogin/frontend (+ foxlogin/frontend/<feature>)  browser and apps, publishable key
+//   foxlogin/server                                    your backend, secret key
+export { FoxLogin } from "./full.js";
+export * from "./frontend.js";
+export { envBaseUrl } from "./discovery.js";
