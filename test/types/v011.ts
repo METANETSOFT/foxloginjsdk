@@ -17,6 +17,14 @@ export async function backend(admin: FoxLoginAdmin, token: string): Promise<stri
   await admin.applications.create({ name: "Kuantum", region: "EU", tokenAlg: alg });
   const patch: ApplicationUpdate = { sign_in: { username: true } };
   await admin.applications.update("app_1", patch);
+  const security: ApplicationUpdate = {
+    password: { min_length: 12, require_digit: true, leaked_check: true },
+    lockout: { enabled: true, max_attempts: 5, window_minutes: 15, lock_minutes: 30 },
+    session: { lifetime_minutes: 1440, idle_timeout_minutes: null },
+    block_disposable_email: true,
+    allowed_origins: [],
+  };
+  await admin.applications.update("app_1", security);
   const v = await admin.tokens.verify("app_1", token);
   const link: string = (await admin.organization.claimLink()).claim_url;
   return `${v.alg} ${v.claims.sub} ${link}`;

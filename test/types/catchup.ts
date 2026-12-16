@@ -1,7 +1,7 @@
 // Compiled (never run) by `npm test`: the results and refusals added with the server catch-up
 // narrow the way an application reads them.
 import { FoxLogin, refusalOf } from "../../src/index.js";
-import type { FoxRefusal, LinkRequired, MagicLinkResult, OwnSession, RedirectResult, TwoFactorStatus, User } from "../../src/index.js";
+import type { EmailCodeRequired, FoxRefusal, LinkRequired, SocialAccount, MagicLinkResult, OwnSession, RedirectResult, TwoFactorStatus, User } from "../../src/index.js";
 
 export async function magic(fox: FoxLogin): Promise<string> {
   const r: MagicLinkResult = await fox.signInWithMagicLink({ token: "fxm_1", region: "tr" });
@@ -22,6 +22,15 @@ export async function back(fox: FoxLogin): Promise<string | null> {
     }
     case "link_other_browser":
       return (await fox.signInWithMagicLinkCode({ email: "a@b.com", code: "482913" })).status;
+    case "email_code_required": {
+      const e: EmailCodeRequired = r;
+      await fox.startSocialEmailCode({ ticket: e.ticket, region: e.region });
+      return (await fox.finishSocialEmailCode({ ticket: e.ticket, code: "481902", region: e.region })).status;
+    }
+    case "social_link_ready": {
+      const a: SocialAccount = await fox.finishSocialLink({ ticket: r.ticket, region: r.region });
+      return a.provider;
+    }
     case "country_required":
     case "profile_required":
       return r.ticket;

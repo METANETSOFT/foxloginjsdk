@@ -2,6 +2,57 @@
 
 ## Unreleased
 
+### Application update carries every setting
+
+- `ApplicationUpdate` (input of `applications.update`) now types every setting `PATCH
+  /v1/applications/{app_id}` accepts, among them the security settings `password`, `lockout`,
+  `session`, `block_disposable_email` and `allowed_origins` (browser origins that may use the
+  publishable key; replaces the list, `[]` allows every origin).
+
+### Social accounts: unverified email codes, link and unlink while signed in
+
+- `email_code_required`: a social sign-in whose provider did not verify the address now comes
+  back from `handleRedirect` (`fox_status=email_code_required`, `fox_ticket`, `fox_region`) and
+  `signInWithIdToken` as `EmailCodeRequired { ticket, region }`. Finish with
+  `startSocialEmailCode({ ticket, region })` (`POST /v1/client/oauth/email_code/start`,
+  operation `client.oauth.email_code.start`) and `finishSocialEmailCode({ ticket, code,
+  country?, region })` (`POST /v1/client/oauth/email_code`, operation `client.oauth.email_code`),
+  which resolves to a `SignInResult`, `country_required` or `LinkRequired`.
+- Signed in: `listSocialAccounts()`, `startSocialLink({ provider, redirectUri, state? })`
+  (`{ url, expiresIn }`; the return is `social_link_ready` from `handleRedirect`),
+  `finishSocialLink({ ticket, region? })`, `linkSocialNative({ provider, idToken, nonce })` and
+  `unlinkSocialAccount({ provider })` (operations `client.social_accounts.*`). Types
+  `SocialAccount`, `SocialLinkStart`, `EmailCodeRequired`, `SocialLinkReady`.
+- **Type change**: `RedirectResult` has two more members (`email_code_required`,
+  `social_link_ready`); an exhaustive `switch` on it needs the new cases.
+- `AppConfig.providers.apple.native_only` and `Provider.native_only`: Apple sign-in that works
+  only in the iOS app (hide the web button).
+- `ErrorCodes`: `usernameReserved`, `socialAccountInUse`, `lastSignInMethod`,
+  `appleNativeOnly`, `emailCodeRequired`.
+
+### Removed: guest sign-up
+
+- **Breaking**: `signUpAsGuest` is gone (the server no longer has `POST /v1/client/sign_up/guest`,
+  operation `client.sign_up.guest`), and so are `AppConfig.identifiers.guest` and
+  `ErrorCodes.guestDisabled` (`guest_disabled`). A guest is now an ordinary username account
+  your server creates with the secret key: `admin.users.create(appId, { username, password,
+  country })` (no email or phone); the app then signs in with `signIn({ identifier: username,
+  password })`. An `identifiers.guest` key from older servers is ignored, and `"guest"` stays a
+  readable `Identifier.source` of older accounts.
+
+### Native sign-in (Google One Tap, Credential Manager, Sign in with Apple)
+
+- `signInWithIdToken({ provider, idToken, nonce, country?, profile?, name? })` on `FoxLogin`,
+  and as a function in `foxlogin/frontend/social` (`POST /v1/client/oauth/native`, operation
+  `client.oauth.native`): signs in with a Google or Apple ID token the app already has
+  (Google One Tap or the Sign in with Google button on the web, Credential Manager on
+  Android, Sign in with Apple), without a redirect. Resolves to the usual `SignInResult`,
+  `{status: "country_required", ticket}` (finish with `completeGoogleSignUp`) or
+  `LinkRequired` (finish with `linkAccount`).
+- `createNativeNonce()` (`raw` for Fox Login, `hashed` = SHA-256 hex for the provider) and
+  `sha256Hex()`, exported from `foxlogin` and `foxlogin/frontend`; types `NativeNonce` and
+  `NativeProvider`.
+
 ### Security fix (fox-operations#3960): `applicationId` is required by default
 
 Every application in a region signs session tokens with the same region key, so a valid
