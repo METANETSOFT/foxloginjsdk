@@ -28,6 +28,15 @@ test("region comes from the publishable key", () => {
   assert.throws(() => regionFromPublishableKey("pk_live_abc"), FoxLoginError);
 });
 
+test("region codes with digits (usr_eu1_…) are read as well as two-letter ones (usr_eu_…)", () => {
+  assert.equal(regionFromPublishableKey("pk_live_eu1_abc"), "eu1");
+  assert.equal(new FoxLogin({ publishableKey: "pk_live_eu1_x" }).baseUrl, "https://eu1.auth.foxlogin.app");
+  const fox = new FoxLogin({ publishableKey: "pk_live_eu_x" });
+  assert.equal(fox.accountRegion({ user: { id: "usr_eu1_8f2c91a7" }, access_token: "opaque" }), "EU1");
+  assert.equal(fox.accountRegion({ user: { id: "usr_eu_8f2c91a7" }, access_token: "opaque" }), "EU");
+  assert.equal(fox.accountRegion({ user: { id: "usr_1x_8f2c91a7" }, access_token: "opaque" }), null);
+});
+
 // fox-operations#3976: cross-tab session coordination. `localStorage` is shared between "tabs"
 // (two clients backed by the same Map), as it is between real browser tabs of one origin.
 function sharedLocalStorage() {
@@ -53,8 +62,8 @@ test("cross-tab: signOut in one client is reflected in another sharing the same 
     const seenB = [];
     tabB.onChange((s) => seenB.push(s.status));
     await tabA.signOut();
-    // The channel message is delivered asynchronously; give the microtask/event queue a turn.
-    await new Promise((r) => setTimeout(r, 20));
+    // The channel message is delivered asynchronously (later under load): wait for it, up to 2 s.
+    for (let waited = 0; seenB.length === 0 && waited < 2000; waited += 10) await new Promise((r) => setTimeout(r, 10));
     assert.deepEqual(seenB, ["signed_out"], "tabB's in-memory session was cleared by tabA's sign-out broadcast");
     tabA.channel?.close();
     tabB.channel?.close();

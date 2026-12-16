@@ -1,6 +1,35 @@
 # Changelog
 
-## Unreleased
+## 0.12.0 — 16 December 2026
+
+Everything since 0.11.0-beta.2: native sign-in (Google One Tap / Credential Manager / Sign in
+with Apple), social account linking and email codes for unverified social addresses, identifier
+changes with a strong factor, flexible sign-in identifiers (email, phone or username), email
+codes as a second factor, framework bindings (React, Next.js, Vue, Svelte, Express, Hono,
+Fastify), frontend/server entry points, and four security fixes (fox-operations#3960, #3966,
+#3976 below; #3962's profile-phone calls were superseded by identifier changes). Guest sign-up
+is removed.
+
+### Security fixes (fox-operations#3966, #3976)
+
+- **#3966, social OAuth sign-in requires state + PKCE (S256).** `signInWithGoogle` and
+  `signInWithProvider` generate a PKCE pair with `createPkce()` next to the random `state`, keep
+  both in `sessionStorage` and send `code_challenge` / `code_challenge_method=S256`;
+  `handleRedirect` sends the kept `code_verifier` at the token exchange, so a leaked `fox_code`
+  can't be redeemed by a browser that never started the flow. **Breaking**: both methods are now
+  `async` (`Promise<void>`), and `googleSignInUrl` / `oauthSignInUrl` take a required `state`
+  and `codeChallenge`.
+- **#3976, cross-tab sessions.** `refresh()` is coordinated across tabs with the Web Locks API
+  (a second tab re-reads the just-rotated refresh token instead of sending a stale one), and
+  `signOut()` tells other tabs at once over a `BroadcastChannel`. New export
+  `storageKeyForKey(publishableKey)` (drop another application's stored session on sign-out).
+
+### Regions with digits in their code
+
+- Region codes are 2–8 lowercase letters or digits, starting with a letter (the server's rule):
+  user ids like `usr_eu1_…` (and `pk_live_eu1_…` keys, `prt_eu1_…` tokens) now name region
+  `EU1`; two-letter ones (`usr_eu_…`) work as before. Earlier versions ignored such an id and
+  fell back to the `rgn` claim or the entry host.
 
 ### Identifier changes: a strong factor, then a code to the new value (2026-12-15)
 
