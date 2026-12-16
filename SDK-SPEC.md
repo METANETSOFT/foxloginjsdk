@@ -191,6 +191,7 @@ All additions; nothing above changes its meaning. Names are the JavaScript ones.
 | `handleRedirect(url)` with `fox_status=link_required` | — | result `{status: "link_required", ticket, region}` from `fox_ticket` and `fox_region`; nothing is called. `completeGoogleSignUp` returns the same result when `/v1/client/oauth/complete` answers `{"status":"link_required","ticket","region"}` |
 | `sendLinkCode({ticket, region?})` | `POST /v1/client/oauth/link/start` | host of `region`; body `ticket`; `202 code_sent` |
 | `linkAccount({ticket, region?, code?})` | `POST /v1/client/oauth/link` | host of `region`; with `code`: body `ticket`, `code`, no `Authorization`. Without: body `ticket` and the access token of the current session as Bearer (`signed_out` raised locally when there is none; `403 not_this_account`). Sign-in result |
+| `signInWithIdToken({provider, idToken, nonce, country?, profile?, name?})` | `POST /v1/client/oauth/native` | entry host; body `provider` (`google` or `apple`, else `invalid_provider` status 0 locally), `id_token`, `nonce` (the raw value), `country`, `profile`, `name` (trimmed, Apple's first-time name). Sign-in result, `{status: "country_required", ticket}` (finish with `completeGoogleSignUp`) or `{status: "link_required", ticket, region}`. `401 invalid_id_token`, `409 nonce_used`, `422 provider_not_configured` / `provider_disabled` / `email_not_verified`. Helper `createNativeNonce()` → `{raw, hashed}`: 32 random bytes as base64url, `hashed` = lowercase hex SHA-256 of `raw`, which the app gives the provider |
 | `sendStepUpSmsCode()` | `POST /v1/client/mfa/sms/send` (Bearer) | the code for `stepUp({code, factor: "sms"})` |
 | `getProfile()` | `GET /v1/client/profile` (Bearer) | User plus `has_password` and `two_factor` = `{enabled, factors, totp, sms, passkeys, required, passed}` |
 | `changePassword({currentPassword?, newPassword})` | `POST /v1/client/password` (Bearer) | body `current_password` (only when given), `new_password`; `{"status":"password_changed","sessions_revoked"}` → `{sessionsRevoked}`. On `401 invalid_token` the SDK clears its stored session |
@@ -294,10 +295,10 @@ operation names (discovery `operations` keys), so every SDK sends the same reque
   `phone_number`, `phone_number_verified`, `preferred_username` (application setting
   `token.identifier_claims`), and `req` (list of strings): a restricted requirements token.
 - **App info** (`GET /v1/client/app`): `label_groups` is gone. New `identifiers` =
-  `{email, phone, username: "off"|"optional"|"required", guest: bool, default_calling_code:
-  string|null}` and `sign_in.sms`. User field modes are `off|optional|required`; `on` is read as
-  `optional`. `email` is a key of `user_fields.fields`. A custom field may carry `off_since`
-  (RFC 3339 or null).
+  `{email, phone, username: "off"|"optional"|"required", default_calling_code: string|null}`
+  (older servers may also send `guest`; SDKs ignore it) and `sign_in.sms`. User field modes are
+  `off|optional|required`; `on` is read as `optional`. `email` is a key of `user_fields.fields`.
+  A custom field may carry `off_since` (RFC 3339 or null).
 - **Sign-in outcome** (breaking: a new case): besides `signed_in`, `mfa_required`,
   `mfa_setup_required`, a sign-in may answer `status: "requirements"`. On the wire it is a token
   pair plus `{status: "requirements", requirements: [...], details: {fields: [...],
@@ -336,7 +337,6 @@ operation names (discovery `operations` keys), so every SDK sends the same reque
 | `startSignUp({email | phone | identifier, country})` | `client.sign_up.start` | `POST /v1/client/sign_up/start` | `202 verification_sent` (+ `channel`). |
 | `checkSignUpCode({email | phone | identifier, code})` | `client.sign_up.code` | `POST /v1/client/sign_up/code` | `{status: "code_valid"}`. |
 | `completeSignUp({email | phone | identifier, code, password?, username?, name?, profile?, country?})` or `{username, country, password?}` | `client.sign_up.complete` | `POST /v1/client/sign_up/complete` | Username only: no code, `country` required. |
-| `signUpAsGuest({country})` | `client.sign_up.guest` | `POST /v1/client/sign_up/guest` | Sign-in outcome (`guest-…` username). `403 guest_disabled`. |
 | `sendSignInCode({identifier})` | `client.sign_in.code` | `POST /v1/client/sign_in/code` | `202 code_sent`; email code or SMS by kind. `{email}` keeps the old `client.sign_in.email_code`. |
 | `verifySignInCode({identifier, code})` | `client.sign_in.code.verify` | `POST /v1/client/sign_in/code/verify` | Sign-in outcome. |
 | `startPasswordReset({identifier} | {email}, redirectUrl?)` | `client.password_reset` | `POST /v1/client/password_reset` | Phone → SMS code. |
@@ -366,7 +366,7 @@ Identifier calls use the full session's access token, else the pending requireme
 
 | Method | Operation | HTTP | Notes |
 |---|---|---|---|
-| `users.create(appId, {email?, phone?, username?, country, name?, labels?, password?, emailVerified?, phoneVerified?, profile?})` | `users.create` | `POST /v1/applications/{app_id}/users` | **Breaking**: `email` optional; at least one identifier (`missing_identifier` locally). `409 email_exists` / `identifier_taken`. |
+| `users.create(appId, {email?, phone?, username?, country, name?, labels?, password?, emailVerified?, phoneVerified?, profile?})` | `users.create` | `POST /v1/applications/{app_id}/users` | **Breaking**: `email` optional; at least one identifier (`missing_identifier` locally). `409 email_exists` / `identifier_taken`. `{username, password, country}` alone is a guest account made by the tenant's server (the special guest sign-up was removed 2026-12-16). |
 | `users.list(appId, {…, emailVerified?, phoneVerified?})` | `users.list` | `GET /v1/applications/{app_id}/users` | Query `email_verified=false`, `phone_verified=false`. |
 | `users.update(appId, userId, {name?, profile?})` | `users.update` | `PATCH /v1/applications/{app_id}/users/{user_id}` | Identifiers cannot change here: `409 identifier_change_required`. |
 | `users.setLabels(appId, userId, labels)` | `users.labels.set` | `PUT /v1/applications/{app_id}/users/{user_id}/labels` | Body = the labels object; replaces all; returns the labels. The way to give a user a label they chose in your app (README recipe "Let users choose a label"). |
@@ -394,7 +394,6 @@ Expose them as constants (`ErrorCodes` / an enum) and pass them through as the e
 | `last_identifier`, `required_identifier` | 409 | |
 | `identifiers_frozen` | 423 | `refusalOf` → `{code}` |
 | `labels_not_allowed` | 400 | sign-up with labels |
-| `guest_disabled` | 403 | |
 | `missing_identifier` | 400 | also raised locally (status 0) before sending |
 | `plan_limit` | 402 | |
 | `custom_field_not_deletable` | 422 | |

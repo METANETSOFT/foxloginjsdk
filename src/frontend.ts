@@ -18,12 +18,12 @@
 //   foxlogin/frontend/profile-phone  the sign-in phone, proved with a texted code and a fresh proof
 // `FoxLogin` from "foxlogin" (or "foxlogin/frontend/all") is the same client with every
 // feature as a method.
-export { FoxLoginFrontend, memoryStorage, localStorageStorage, regionFromPublishableKey } from "./client.js";
+export { FoxLoginFrontend, memoryStorage, localStorageStorage, regionFromPublishableKey, storageKeyForKey } from "./client.js";
 export type { FoxLoginOptions, SessionStorage, AuthState, AppConfig, FieldRule, FieldMode, HostedPage, ClientRequestOptions, CompleteSignUpInput } from "./client.js";
-export { createPkce } from "./pkce.js";
+export { createPkce, createNativeNonce, sha256Hex } from "./pkce.js";
 export { BASE_URL_ENV } from "./discovery.js";
 export type { DiscoveryDocument, DiscoveryOperation, DiscoveryRegion, RequestOptions, ServerKind } from "./discovery.js";
 export { FoxLoginError, refusalOf, ErrorCodes } from "./errors.js";
 export type { FoxRefusal, ErrorCode } from "./errors.js";
 export { isValidEmail, isValidPhone, isValidUsername, normalizePhone, identifierKind } from "./validate.js";
-export type { User, Session, TokenPair, SessionClaims, Region, SignInResult, MfaRequired, MfaFactor, GoogleProfileRequired, Passkey, PasskeyChallenge, InvitationInfo, SocialProvider, StepUpResult, Labels, TwoFactorStatus, OwnSession, LinkRequired, MagicLinkResult, RedirectResult, Identifier, IdentifierKind, IdentifierChange, IdentifierChangeStep, IdentifierList, StrongFactor, Requirement, RequirementsDetails, RequirementsResult, SignUpResult } from "./types.js";
+export type { User, Session, TokenPair, SessionClaims, Region, SignInResult, MfaRequired, MfaFactor, GoogleProfileRequired, Passkey, PasskeyChallenge, InvitationInfo, SocialProvider, StepUpResult, Labels, TwoFactorStatus, OwnSession, LinkRequired, EmailCodeRequired, SocialLinkReady, SocialAccount, SocialLinkStart, NativeNonce, NativeProvider, MagicLinkResult, RedirectResult, Identifier, IdentifierKind, IdentifierChange, IdentifierChangeStep, IdentifierList, StrongFactor, Requirement, RequirementsDetails, RequirementsResult, SignUpResult } from "./types.js";

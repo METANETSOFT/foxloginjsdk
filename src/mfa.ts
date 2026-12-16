@@ -132,17 +132,26 @@ export async function removeEmailMfa(fox: FoxLoginFrontend, input: { code: strin
   await fox.mfaCall<void>("client.mfa.email.remove", { code: input.code });
 }
 
+/** What `POST /v1/client/step_up` and `…/step_up/passkey/verify` answer. */
+export type StepUpResponse = { session_id: string; access_token: string; expires_in: number; auth_time: number; amr: string[]; mfa: boolean };
+
 /**
  * Confirms it is still the user before a sensitive action: send exactly one of `password`
- * and `code` (a current authenticator code, or, with `factor: "sms"`, the code
- * `sendStepUpSmsCode` sent, or, with `factor: "email"`, the code `sendEmailMfaCode` sent;
- * refused with `mfa_email_not_independent` in a session whose first step was the mailbox). `factor` is sent only when given. The session gets a fresh access token whose
+ * and `code` (a current authenticator code or a recovery code, or, with `factor: "sms"`, the
+ * code `sendStepUpSmsCode` sent, or, with `factor: "email"`, the code `sendEmailMfaCode` sent;
+ * refused with `mfa_email_not_independent` in a session whose first step was the mailbox;
+ * `factor: "recovery_code"` for a recovery code, which is used up). A passkey uses
+ * `stepUpWithPasskey` from `foxlogin/frontend/passkeys`. `factor` is sent only when given. The session gets a fresh access token whose
  * `auth_time` is now (a code also sets `mfa` and `mfa_time`); `getToken()` returns it and
  * your backend checks those claims. The refresh token does not change.
  */
-export async function stepUp(fox: FoxLoginFrontend, input: { password: string } | { code: string; factor?: "totp" | "sms" | "email" }): Promise<StepUpResult> {
+export async function stepUp(fox: FoxLoginFrontend, input: { password: string } | { code: string; factor?: "totp" | "recovery_code" | "sms" | "email" }): Promise<StepUpResult> {
   const body = "password" in input ? { password: input.password } : { code: input.code, ...(input.factor ? { factor: input.factor } : {}) };
-  const r = await fox.authed<{ session_id: string; access_token: string; expires_in: number; auth_time: number; amr: string[]; mfa: boolean }>("client.step_up", body);
+  return applyStepUp(fox, await fox.authed<StepUpResponse>("client.step_up", body));
+}
+
+/** Keeps the fresh access token of a step-up as the session's, and returns its facts. */
+export async function applyStepUp(fox: FoxLoginFrontend, r: StepUpResponse): Promise<StepUpResult> {
   if (fox.session) {
     fox.session = { ...fox.session, access_token: r.access_token, expires_at: Date.now() + r.expires_in * 1000, session_id: r.session_id ?? fox.session.session_id };
     await fox.storage.set(fox.storageKey, JSON.stringify(fox.session));

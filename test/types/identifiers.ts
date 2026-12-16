@@ -23,8 +23,7 @@ export async function signUp(fox: FoxLogin): Promise<string> {
   }
   await fox.signUp({ username: "ece", password: "pw", country: "TR" });
   await fox.completeSignUp({ username: "ece", country: "TR" });
-  await fox.completeSignUp({ identifier: "a@b.com", code: "1", password: "pw" });
-  return (await fox.signUpAsGuest({ country: "DE" })).status;
+  return (await fox.completeSignUp({ identifier: "a@b.com", code: "1", password: "pw" })).status;
 }
 
 export async function requirements(fox: FoxLogin): Promise<string> {
@@ -65,6 +64,7 @@ export const kind: "email" | "phone" | "username" = identifierKind("ece").kind;
 export async function server(admin: FoxLoginAdmin): Promise<boolean> {
   await admin.users.create("app_1", { phone: "+905321234567", phoneVerified: true, country: "TR" });
   await admin.users.create("app_1", { username: "ece", country: "TR" });
+  await admin.users.create("app_1", { username: "guest-k3x9q", password: "pw", country: "TR" });
   await admin.users.setLabels("app_1", "usr_tr_1", { plan: "pro", roles: ["a", "b"] });
   const page = await admin.users.list("app_1", { emailVerified: false, phoneVerified: false });
   await admin.users.identifiers.add("app_1", "usr_tr_1", { kind: "email", value: "a@b.com" });

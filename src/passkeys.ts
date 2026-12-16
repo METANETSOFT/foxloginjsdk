@@ -2,7 +2,8 @@
 import type { FoxLoginFrontend } from "./client.js";
 import { FoxLoginError } from "./errors.js";
 import { passkeyOptionsForChange, submitFactor } from "./identifiers.js";
-import type { User, Session, SignInResult, Passkey, PasskeyChallenge, IdentifierChange } from "./types.js";
+import { applyStepUp, type StepUpResponse } from "./mfa.js";
+import type { User, Session, SignInResult, Passkey, PasskeyChallenge, IdentifierChange, StepUpResult } from "./types.js";
 
 function unsupportedPasskeys(): FoxLoginError {
   return new FoxLoginError({ status: 0, code: "passkeys_unsupported", message: "This browser does not support passkeys (WebAuthn).", retryable: false });
@@ -114,4 +115,24 @@ export async function verifyMfaWithPasskey(fox: FoxLoginFrontend, input: { mfaTo
 export async function verifyIdentifierChangeWithPasskey(fox: FoxLoginFrontend, changeId: string): Promise<IdentifierChange> {
   const c = await passkeyOptionsForChange(fox, changeId);
   return submitFactor(fox, changeId, { passkeyToken: c.passkeyToken, credential: await webauthn("get", c.options) });
+}
+
+/** Passkeys, low level: starts a step-up with a passkey for the signed-in user (`POST /v1/client/step_up/passkey`). Throws `no_passkey` when the user has none. */
+export async function startPasskeyStepUp(fox: FoxLoginFrontend): Promise<PasskeyChallenge> {
+  return challenge(await fox.authed("client.step_up.passkey"));
+}
+
+/** Passkeys, low level: finishes the step-up with the browser's answer; the session gets a fresh access token, as with `stepUp`. */
+export async function finishPasskeyStepUp(fox: FoxLoginFrontend, input: { passkeyToken: string; credential: Record<string, unknown> }): Promise<StepUpResult> {
+  return applyStepUp(fox, await fox.authed<StepUpResponse>("client.step_up.passkey.verify", { passkey_token: input.passkeyToken, credential: input.credential }));
+}
+
+/**
+ * Browser: confirms it is still the user with a passkey (shows the browser's passkey prompt),
+ * like `stepUp` with a code. A passkey is a second factor: afterwards `mfa` is true and the
+ * user can, for example, change their password (`changePassword`).
+ */
+export async function stepUpWithPasskey(fox: FoxLoginFrontend): Promise<StepUpResult> {
+  const c = await startPasskeyStepUp(fox);
+  return finishPasskeyStepUp(fox, { passkeyToken: c.passkeyToken, credential: await webauthn("get", c.options) });
 }

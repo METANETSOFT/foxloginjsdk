@@ -11,7 +11,7 @@ import * as invitations from "./invitations.js";
 import * as identifiers from "./identifiers.js";
 import * as profile_phone from "./profile-phone.js";
 import type { HostedPage } from "./client.js";
-import type { User, SignInResult, Passkey, PasskeyChallenge, InvitationInfo, SocialProvider, StepUpResult, LinkRequired, MagicLinkResult, RedirectResult, Identifier, IdentifierChange, IdentifierKind, IdentifierList, StrongFactor } from "./types.js";
+import type { User, SignInResult, Passkey, PasskeyChallenge, InvitationInfo, SocialProvider, StepUpResult, LinkRequired, EmailCodeRequired, SocialAccount, SocialLinkStart, NativeProvider, MagicLinkResult, RedirectResult, Identifier, IdentifierChange, IdentifierKind, IdentifierList, StrongFactor } from "./types.js";
 
 export class FoxLogin extends FoxLoginFrontend {
   /**
@@ -112,13 +112,14 @@ export class FoxLogin extends FoxLoginFrontend {
 
   /**
    * Confirms it is still the user before a sensitive action: send exactly one of `password`
-   * and `code` (a current authenticator code, or, with `factor: "sms"`, the code
-   * `sendStepUpSmsCode` sent, or, with `factor: "email"`, the code `sendEmailMfaCode` sent).
+   * and `code` (a current authenticator code or a recovery code, or, with `factor: "sms"`, the
+   * code `sendStepUpSmsCode` sent, or, with `factor: "email"`, the code `sendEmailMfaCode` sent;
+   * `factor: "recovery_code"` for a recovery code). A passkey: `stepUpWithPasskey()`.
    * `factor` is sent only when given. The session gets a fresh access token whose
    * `auth_time` is now (a code also sets `mfa` and `mfa_time`); `getToken()` returns it and
    * your backend checks those claims. The refresh token does not change.
    */
-  stepUp(input: { password: string } | { code: string; factor?: "totp" | "sms" | "email" }): Promise<StepUpResult> {
+  stepUp(input: { password: string } | { code: string; factor?: "totp" | "recovery_code" | "sms" | "email" }): Promise<StepUpResult> {
     return mfa.stepUp(this, input);
   }
 
@@ -205,6 +206,8 @@ export class FoxLogin extends FoxLoginFrontend {
    * `country_required` (the country) or `profile_required` (the application's required fields
    * in `fields`, plus the country when `country` is null). Then call `completeGoogleSignUp`.
    * `link_required`: the address belongs to an existing account; finish with `linkAccount`.
+   * `email_code_required`: finish with `startSocialEmailCode` / `finishSocialEmailCode`.
+   * `social_link_ready`: the return of `startSocialLink`; finish with `finishSocialLink`.
    * `link_other_browser`: a magic link opened in a browser that did not ask for it.
    * Throws `FoxLoginError` with the code from `fox_error` when the sign-in did not finish.
    */
@@ -223,6 +226,62 @@ export class FoxLogin extends FoxLoginFrontend {
    */
   completeGoogleSignUp(input: { ticket: string; country?: string; profile?: Record<string, unknown> }): Promise<SignInResult | LinkRequired> {
     return social.completeGoogleSignUp(this, input);
+  }
+
+  /**
+   * Signs in with an ID token the app already has (Google One Tap or the Sign in with Google
+   * button on the web, Credential Manager on Android, Sign in with Apple), requested with
+   * `nonce.hashed` from `createNativeNonce`; pass `nonce.raw` here. `country_required`: ask
+   * for the country, then `completeGoogleSignUp`. `link_required`: finish with `linkAccount`.
+   */
+  signInWithIdToken(input: { provider: NativeProvider; idToken: string; nonce: string; country?: string; profile?: Record<string, unknown>; name?: string }): Promise<SignInResult | LinkRequired | EmailCodeRequired | { status: "country_required"; ticket: string }> {
+    return social.signInWithIdToken(this, input);
+  }
+
+  /**
+   * `email_code_required`, step 1: emails a six-digit code to the address the provider gave
+   * (masked in `email`). `region` is the one that came with the ticket.
+   */
+  startSocialEmailCode(input: { ticket: string; region?: string | null }): Promise<{ status: "code_sent"; email: string }> {
+    return social.startSocialEmailCode(this, input);
+  }
+
+  /**
+   * Finishes `email_code_required` with the code: signs in (an existing account with the
+   * address is linked at once), or `country_required` (finish with `completeGoogleSignUp`)
+   * or `link_required` (finish with `linkAccount`).
+   */
+  finishSocialEmailCode(input: { ticket: string; code: string; country?: string; region?: string | null }): Promise<SignInResult | LinkRequired | { status: "country_required"; ticket: string }> {
+    return social.finishSocialEmailCode(this, input);
+  }
+
+  /** The social accounts linked to the signed-in user. */
+  listSocialAccounts(): Promise<SocialAccount[]> {
+    return social.listSocialAccounts(this);
+  }
+
+  /**
+   * Starts linking a social account to the signed-in user: send the browser to `url`; it comes
+   * back with `social_link_ready` from `handleRedirect`. Needs fresh proof
+   * (`reauthentication_required`: call `stepUp`, then repeat).
+   */
+  startSocialLink(input: { provider: SocialProvider; redirectUri: string; state?: string }): Promise<SocialLinkStart> {
+    return social.startSocialLink(this, input);
+  }
+
+  /** Finishes `social_link_ready` with this session; resolves to the linked account. */
+  finishSocialLink(input: { ticket: string; region?: string | null }): Promise<SocialAccount> {
+    return social.finishSocialLink(this, input);
+  }
+
+  /** Links a Google or Apple account to the signed-in user with an ID token the app already has. */
+  linkSocialNative(input: { provider: NativeProvider; idToken: string; nonce: string }): Promise<SocialAccount> {
+    return social.linkSocialNative(this, input);
+  }
+
+  /** Unlinks the signed-in user's account of `provider` (`last_sign_in_method` when it is the only way in). */
+  unlinkSocialAccount(input: { provider: SocialProvider | (string & {}) }): Promise<void> {
+    return social.unlinkSocialAccount(this, input);
   }
 
   /**
@@ -322,6 +381,21 @@ export class FoxLogin extends FoxLoginFrontend {
   /** Browser: the second sign-in step with a passkey instead of a code. */
   verifyMfaWithPasskey(input: { mfaToken: string }): Promise<User> {
     return passkeys.verifyMfaWithPasskey(this, input);
+  }
+
+  /** Passkeys, low level: starts a step-up with a passkey (`no_passkey` when the user has none). */
+  startPasskeyStepUp(): Promise<PasskeyChallenge> {
+    return passkeys.startPasskeyStepUp(this);
+  }
+
+  /** Passkeys, low level: finishes the step-up with the browser's answer; the session gets a fresh access token. */
+  finishPasskeyStepUp(input: { passkeyToken: string; credential: Record<string, unknown> }): Promise<StepUpResult> {
+    return passkeys.finishPasskeyStepUp(this, input);
+  }
+
+  /** Browser: confirms it is still the user with a passkey, like `stepUp` with a code (sets `mfa`). */
+  stepUpWithPasskey(): Promise<StepUpResult> {
+    return passkeys.stepUpWithPasskey(this);
   }
 
   /**

@@ -23,7 +23,7 @@ only the ones the application uses; a bundler leaves the others out (`sideEffect
 
 | Module | Functions |
 |---|---|
-| `foxlogin/frontend/social` | `signInWithGoogle`, `signInWithProvider` (Microsoft, GitHub, Apple), `handleRedirect`, `completeGoogleSignUp`, `sendLinkCode`, `linkAccount` |
+| `foxlogin/frontend/social` | `signInWithGoogle`, `signInWithProvider` (Microsoft, GitHub, Apple), `handleRedirect`, `completeGoogleSignUp`, `sendLinkCode`, `linkAccount`, `startSocialEmailCode`, `finishSocialEmailCode`, `listSocialAccounts`, `startSocialLink`, `finishSocialLink`, `linkSocialNative`, `unlinkSocialAccount` |
 | `foxlogin/frontend/magic-link` | `sendMagicLink`, `handleMagicLinkRedirect`, `signInWithMagicLink`, `signInWithMagicLinkCode` |
 | `foxlogin/frontend/passkeys` | `signInWithPasskey`, `registerPasskey`, `listPasskeys`, `renamePasskey`, `deletePasskey`, `verifyMfaWithPasskey`, `verifyIdentifierChangeWithPasskey` |
 | `foxlogin/frontend/mfa` | `setupTotp`, `enableTotp`, `disableTotp`, `setupSmsMfa`, `enableSmsMfa`, `sendMfaSmsCode`, `removeSmsMfa`, `setupEmailMfa`, `enableEmailMfa`, `sendMfaEmailCode`, `sendEmailMfaCode`, `removeEmailMfa`, `stepUp`, `sendStepUpSmsCode` |
@@ -101,7 +101,7 @@ your own calls to the end-user API, `await fox.accountHost()` is that region's h
 
 An application decides which sign-in identifiers it takes: an email address, a phone number
 (E.164), a username, or several (`getAppConfig().identifiers`: `email`, `phone`, `username`
-each `off`, `optional` or `required`, plus `guest` and `default_calling_code`). An account may
+each `off`, `optional` or `required`, plus `default_calling_code`). An account may
 have no email at all, so `user.email` can be `null`; `user.phone`, `user.username` and
 `user.identifiers` (each with `kind`, `value`, `verified`, `primary`, `source`, `state`) say what
 it has.
@@ -121,11 +121,10 @@ or unknown value answers like a wrong password (`401 invalid_credentials`).
 `await fox.hostForIdentifier(typed)` return the region / host for your own calls.
 
 ```ts
-// Sign up with a phone (a code goes by SMS), a username (signed in at once) or as a guest.
+// Sign up with a phone (a code goes by SMS) or a username (signed in at once).
 await fox.signUp({ phone: "+905321234567", password, country: "TR" }); // { status: "verification_sent", channel: "phone" }
 await fox.verifySignUp({ phone: "+905321234567", code });
 const r2 = await fox.signUp({ username: "ece", password, country: "TR" }); // a sign-in result
-await fox.signUpAsGuest({ country: "TR" }); // `guest-…` username; needs identifiers.guest (else 403 guest_disabled)
 
 // Codes and password reset by identifier: an email gets an email, a phone an SMS.
 await fox.sendSignInCode({ identifier: typed });
@@ -162,7 +161,7 @@ with `403 requirements_pending`.
 identifiers. Every add / change / delete needs a strong factor on the account — an
 authenticator app, a passkey or recovery codes; SMS and email codes never count — else
 `403 strong_factor_required` (`refusalOf(e).factors`). Only the first email or phone of an
-account that has none (a guest, a sign-in waiting for its requirements) needs just the code
+account that has none (a username-only account, a sign-in waiting for its requirements) needs just the code
 sent to it.
 
 ```ts
@@ -266,6 +265,45 @@ if (r?.status === "link_required") {
 
 A wrong code throws `invalid_code` and the ticket stays usable (15 minutes, 5 tries per code,
 3 codes); a session of another user throws `not_this_account`.
+
+### A social sign-in whose email the provider did not verify
+
+Some providers hand over an address they have not verified (Facebook always, others at
+times). Nobody is signed in and `handleRedirect` (or `signInWithIdToken`) resolves to
+`email_code_required`; a code to that address proves the mailbox:
+
+```ts
+const r = await fox.handleRedirect();
+if (r?.status === "email_code_required") {
+  const { email } = await fox.startSocialEmailCode({ ticket: r.ticket, region: r.region }); // "e•••@anka.io"
+  const done = await fox.finishSocialEmailCode({ ticket: r.ticket, region: r.region, code, country });
+  // signed_in / mfa_required, country_required (finish with completeGoogleSignUp)
+  // or link_required (finish with linkAccount)
+}
+```
+
+An existing account with that address is linked at once. A wrong code throws `invalid_code`
+(10 minutes and 5 tries per code, 3 codes per ticket, then `rate_limited`).
+
+### Linking and unlinking social accounts while signed in
+
+```ts
+const accounts = await fox.listSocialAccounts(); // [{ provider, email, linked_at, last_used_at }]
+const { url } = await fox.startSocialLink({ provider: "github", redirectUri: "https://app.example/settings" });
+location.assign(url);
+// Back on redirectUri:
+const r = await fox.handleRedirect();
+if (r?.status === "social_link_ready") await fox.finishSocialLink({ ticket: r.ticket, region: r.region });
+// Or with an ID token the app already has (Google, Apple):
+await fox.linkSocialNative({ provider: "apple", idToken, nonce: nonce.raw });
+await fox.unlinkSocialAccount({ provider: "github" });
+```
+
+Each needs fresh proof: `reauthentication_required` means call `stepUp` (or
+`stepUpWithPasskey`), then repeat. A provider account linked to another user throws
+`social_account_in_use` (also as `fox_error` on the return); the account's only way to sign in
+cannot be unlinked (`last_sign_in_method`). An Apple provider with `native_only: true` in the
+application config works only in the iOS app: hide the Apple button on web pages.
 
 ### Passkeys
 
@@ -804,7 +842,7 @@ try {
 
 The identifier codes are constants in `ErrorCodes` (`ErrorCodes.strongFactorRequired`,
 `linkStale`, `requirementsPending`, `identifierTaken`, `identifierChangeRequired`,
-`lastIdentifier`, `requiredIdentifier`, `identifiersFrozen`, `labelsNotAllowed`, `guestDisabled`,
+`lastIdentifier`, `requiredIdentifier`, `identifiersFrozen`, `labelsNotAllowed`,
 `missingIdentifier`, `planLimit`, `customFieldNotDeletable`, `invalidPhone`, `invalidUsername`).
 
 ## Other languages

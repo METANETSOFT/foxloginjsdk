@@ -128,3 +128,24 @@ test("admin.organization.claimLink passes already_claimed and not_agent_account 
   code = "not_agent_account";
   await assert.rejects(admin.organization.claimLink(), (e) => e.status === 404 && e.code === "not_agent_account");
 });
+
+test("admin.applications.update sends every security setting under the API's names", async () => {
+  const f = mockFetch({ "PATCH /v1/applications/app_1": { body: app(false) } });
+  const admin = new FoxLoginAdmin({ apiKey: "fk_live_x", fetch: f, baseUrl: "https://api.test" });
+  const patch = {
+    password: { min_length: 12, require_symbol: true, leaked_check: true },
+    lockout: { enabled: true, max_attempts: 5, window_minutes: 15, lock_minutes: 30 },
+    session: { lifetime_minutes: 1440, idle_timeout_minutes: null },
+    block_disposable_email: true,
+    allowed_origins: ["https://shop.example"],
+    mfa: { policy: "required", email: true },
+    identifiers: { recovery_optional: false },
+    sign_up: { mode: "invitation_only" },
+    captcha: { enabled: true, mode: "always" },
+  };
+  await admin.applications.update("app_1", patch);
+  const c = f.last("/v1/applications/app_1");
+  assert.deepEqual([c.method, c.body], ["PATCH", patch]);
+  await admin.applications.update("app_1", { allowed_origins: [] });
+  assert.deepEqual(f.last("/v1/applications/app_1").body, { allowed_origins: [] });
+});
