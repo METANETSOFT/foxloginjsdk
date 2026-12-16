@@ -46,3 +46,29 @@ export function isValidPhone(phone: string): boolean {
 export function isValidUsername(username: string): boolean {
   return /^[A-Za-z0-9_.-]{3,32}$/.test(username.trim());
 }
+
+/**
+ * How Fox Login reads the single sign-in box (the server applies the same rule and decides):
+ * with `@` → email; else, without spaces, `-`, `(`, `)` and `.`, a `+` and digits → phone; with
+ * the application's `identifiers.default_calling_code` a national number of 6+ digits (`0532…`,
+ * or `00…` for an international one) → phone `+<code><digits>`; anything else → username
+ * (numeric usernames stay usernames without a calling code).
+ *
+ * ```ts
+ * identifierKind("ayse@anka.com");             // { kind: "email", value: "ayse@anka.com" }
+ * identifierKind("+90 532 123 45 67");         // { kind: "phone", value: "+905321234567" }
+ * identifierKind("0532 123 45 67", "90");      // { kind: "phone", value: "+905321234567" }
+ * identifierKind("ayse");                      // { kind: "username", value: "ayse" }
+ * ```
+ */
+export function identifierKind(typed: string, defaultCallingCode?: string | null): { kind: "email" | "phone" | "username"; value: string } {
+  const t = typed.trim();
+  if (t.includes("@")) return { kind: "email", value: t };
+  const compact = t.replace(/[ \-().]/g, "");
+  if (/^\+\d+$/.test(compact)) return { kind: "phone", value: compact };
+  if (defaultCallingCode && compact.length >= 6 && /^\d+$/.test(compact)) {
+    if (compact.startsWith("00")) return { kind: "phone", value: `+${compact.slice(2)}` };
+    return { kind: "phone", value: `+${defaultCallingCode}${compact.startsWith("0") ? compact.slice(1) : compact}` };
+  }
+  return { kind: "username", value: t };
+}
