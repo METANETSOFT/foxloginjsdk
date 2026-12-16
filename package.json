@@ -126,7 +126,7 @@
   "types": "./dist/index.d.ts",
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && tsc -p test/types/tsconfig.json && node --test test/sdk.test.js test/v010.test.js test/catchup.test.js test/regions.test.js test/discovery.test.js test/v011.test.js test/baseurl-env.test.js test/split.test.js test/identifiers.test.js test/adapter-react.test.js test/adapter-react-ssr.test.js test/adapter-next.test.js test/adapter-servers.test.js test/adapter-ui.test.js test/adapter-structure.test.js",
+    "test": "npm run build && tsc -p test/types/tsconfig.json && node --test test/sdk.test.js test/v010.test.js test/catchup.test.js test/regions.test.js test/discovery.test.js test/v011.test.js test/baseurl-env.test.js test/split.test.js test/identifiers.test.js test/native-sign-in.test.js test/social-accounts.test.js test/adapter-react.test.js test/adapter-react-ssr.test.js test/adapter-next.test.js test/adapter-servers.test.js test/adapter-ui.test.js test/adapter-structure.test.js",
     "prepublishOnly": "npm test"
   },
   "dependencies": {

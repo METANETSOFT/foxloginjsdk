@@ -343,3 +343,37 @@ test("refusalOf: the refusals a screen has its own text for, with their facts", 
   assert.equal(refusalOf(new Error("sign_ups_paused")), null);
   assert.equal(refusalOf({ code: "sign_ups_paused" }), null);
 });
+
+test("step-up: a recovery code and a passkey; then the password changes with the fresh token", async () => {
+  const options = { publicKey: { challenge: "Y2hhbA", rpId: "shop.example.com", allowCredentials: [] } };
+  const f = mockFetch({
+    "/v1/client/sign_in": { body: { user, ...pair(1) } },
+    "/v1/client/step_up": (c) => ({ body: { session_id: "ses_1", access_token: "at_rc", expires_in: 600, auth_time: 1765400000, amr: ["pwd", "recovery", "mfa"], mfa: true } }),
+    "/v1/client/step_up/passkey": { body: { passkey_token: "pkc_up", options, expires_in: 300 } },
+    "/v1/client/step_up/passkey/verify": { body: { session_id: "ses_1", access_token: "at_pk", expires_in: 600, auth_time: 1765400001, amr: ["pwd", "passkey", "mfa"], mfa: true } },
+    "/v1/client/password": (c) => (c.init.headers.authorization === "Bearer at_pk" ? { body: { status: "password_changed", sessions_revoked: 1 } } : err(403, "reauthentication_required", { details: { second_factor: true, factors: ["passkey"] } })),
+  });
+  const fox = await signedIn(f);
+  await fox.stepUp({ code: "k7d2-9xqp-4mzt", factor: "recovery_code" });
+  assert.deepEqual(f.last("/v1/client/step_up").body, { code: "k7d2-9xqp-4mzt", factor: "recovery_code" });
+  assert.equal(await fox.getToken(), "at_rc");
+
+  // Without a fresh second factor the change is refused with the factors the user can use.
+  await assert.rejects(fox.changePassword({ currentPassword: "old-pw", newPassword: "new-password-1" }), (e) => e.code === "reauthentication_required" && e.details.factors[0] === "passkey");
+
+  // A runtime without WebAuthn: the low-level calls still work.
+  delete globalThis.PublicKeyCredential;
+  await assert.rejects(fox.stepUpWithPasskey(), (e) => e.code === "passkeys_unsupported");
+  assert.deepEqual(await fox.startPasskeyStepUp(), { passkeyToken: "pkc_up", options, expiresIn: 300 });
+  assert.equal(f.last("/v1/client/step_up/passkey").init.headers.authorization, "Bearer at_rc");
+
+  // A browser: the prompt runs and the answer goes to …/verify; the session takes the new token.
+  globalThis.PublicKeyCredential = { parseRequestOptionsFromJSON: (o) => ({ parsed: "get", ...o }) };
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { credentials: { get: async () => ({ toJSON: () => ({ id: "cred-up", type: "public-key" }) }) } } });
+  const up = await fox.stepUpWithPasskey();
+  assert.deepEqual(up, { authTime: 1765400001, amr: ["pwd", "passkey", "mfa"], mfa: true });
+  assert.deepEqual(f.last("/v1/client/step_up/passkey/verify").body, { passkey_token: "pkc_up", credential: { id: "cred-up", type: "public-key" } });
+  assert.equal(await fox.getToken(), "at_pk");
+  assert.deepEqual(await fox.changePassword({ currentPassword: "old-pw", newPassword: "new-password-1" }), { sessionsRevoked: 1 });
+  delete globalThis.PublicKeyCredential;
+});

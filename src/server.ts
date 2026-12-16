@@ -331,15 +331,76 @@ export interface Application {
   redirect_urls?: string[];
 }
 
-/** Input of `applications.update`, under the API's names. Send only what changes. */
+/**
+ * Input of `applications.update`, under the API's names. Send only what changes: a key left
+ * out keeps the stored value. Objects marked "merged" keep the keys you leave out.
+ */
 export interface ApplicationUpdate {
   name?: string;
+  /** Shown on the application's card; `""` removes it. */
+  description?: string;
+  /** Must equal the application's entry region (`422 region_immutable`). */
+  region?: string;
   sector?: string | null;
-  redirect_urls?: string[];
-  country_restriction?: { mode: "all" | "only_listed"; countries: string[] };
-  /** Merged: send only the keys you change. `username` since contract 0.11. */
-  sign_in?: { password?: boolean; email_code?: boolean; magic_link?: boolean; username?: boolean };
   token_alg?: TokenAlg;
+  /** Replaces the stored user fields; a `custom` list left out keeps the custom fields. */
+  user_fields?: { fields?: Record<string, unknown>; custom?: Record<string, unknown>[] };
+  /** More than one value per identifier kind. Merged. */
+  identifiers?: { multi_email?: boolean; multi_phone?: boolean; multi_username?: boolean; default_calling_code?: string | null; recovery_optional?: boolean };
+  /** Merged: send only the keys you change. `username` since contract 0.11. */
+  sign_in?: {
+    password?: boolean;
+    email_code?: boolean;
+    magic_link?: boolean;
+    username?: boolean;
+    merge_same_email?: boolean;
+    email_delivery?: string;
+    sms?: boolean;
+    sms_delivery?: string;
+  };
+  /** Rules for new passwords. Merged. */
+  password?: { min_length?: number; require_digit?: boolean; require_mixed_case?: boolean; require_symbol?: boolean; leaked_check?: boolean };
+  /** The automatic lock of password sign-in after wrong passwords. Merged. */
+  lockout?: { enabled?: boolean; max_attempts?: number; window_minutes?: number; lock_minutes?: number };
+  /** How long sessions last; `idle_timeout_minutes: null` turns the idle timeout off. Merged. */
+  session?: { lifetime_minutes?: number; idle_timeout_minutes?: number | null };
+  /** Refuse addresses of disposable e-mail services (`400 disposable_email`). */
+  block_disposable_email?: boolean;
+  password_reset?: { method?: "code" | "link"; redirect_url?: string | null };
+  /** Where a finished sign-in lands; `null` or `""` clears one. */
+  sign_in_redirects?: { default?: string | null; providers?: Record<string, string | null> };
+  sign_up?: { mode?: "public" | "invitation_only" };
+  /** Merged. */
+  mfa?: { policy?: "off" | "optional" | "required"; recovery_codes?: boolean; sms?: boolean; email?: boolean };
+  /** Replaces the whole list (at most 20). */
+  redirect_urls?: string[];
+  /**
+   * Browser origins that may use the publishable key (at most 20), checked like
+   * `PUT …/allowed-origins`. Replaces the list; `[]` allows every origin.
+   */
+  allowed_origins?: string[];
+  /** SMS protection: countries, limits, "Call me". Merged. */
+  sms?: Record<string, unknown>;
+  /** Look of the hosted sign-in pages. Merged. */
+  hosted?: {
+    display_name?: string | null;
+    logo_url?: string | null;
+    brand_color?: string | null;
+    theme?: "light" | "dark" | "auto";
+    terms_url?: string | null;
+    privacy_url?: string | null;
+    support_url?: string | null;
+  };
+  country_restriction?: {
+    mode: "all" | "only_listed";
+    countries: string[];
+    ip_check?: { enabled?: boolean; sign_up?: boolean; sign_in?: boolean };
+  };
+  providers?: { google?: { enabled?: boolean; mode?: string; client_id?: string; client_secret?: string } };
+  /** CAPTCHA / bot protection. Merged. */
+  captcha?: Record<string, unknown>;
+  /** Passkeys (`enabled`, `rp_id`, `origins`, `hosted_pages`, `android_apps`, `apple_apps`). Merged. */
+  passkeys?: { enabled?: boolean; rp_id?: string; origins?: string[]; hosted_pages?: boolean; android_apps?: unknown[]; apple_apps?: unknown[] };
   [key: string]: unknown;
 }
 

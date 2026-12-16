@@ -4,8 +4,7 @@ export type Region = "EU" | "TR" | (string & {});
 export type IdentifierKind = "email" | "phone" | "username";
 
 /**
- * One sign-in identifier of a user (`user_identifiers`). A user has at least one (a guest has a
- * generated `guest-…` username). Only `active` values that are verified (or usernames) sign in.
+ * One sign-in identifier of a user (`user_identifiers`). A user has at least one. Only `active` values that are verified (or usernames) sign in.
  */
 export interface Identifier {
   id: string;
@@ -17,7 +16,7 @@ export interface Identifier {
   verified_at?: string | null;
   /** The primary value of its kind (the one `User.email` / `phone` / `username` shows). */
   primary: boolean;
-  /** Who added it: the user, the application owner, a social sign-in, an import or a guest sign-up. */
+  /** Who added it: the user, the application owner, a social sign-in, an import or a guest sign-up (older accounts). */
   source: "user" | "owner" | "social" | "import" | "guest" | (string & {});
   /** `pending`: an unverified value given at sign-up, held for 24 hours. `quarantined`: an old value held after a change. */
   state: "active" | "pending" | "quarantined" | (string & {});
@@ -27,7 +26,7 @@ export interface Identifier {
 export interface User {
   id: string;
   region: Region;
-  /** The primary email address; null when the account has none (phone, username or guest accounts). */
+  /** The primary email address; null when the account has none (phone or username accounts). */
   email: string | null;
   email_verified: boolean;
   /** The primary phone number (E.164); null when none. Older servers leave it out. */
@@ -214,6 +213,40 @@ export type SignUpResult = { status: "verification_sent"; channel?: "email" | "p
 export type LinkRequired = { status: "link_required"; ticket: string; region: string | null };
 
 /**
+ * A social sign-in whose provider did not verify the email address. Nobody is signed in.
+ * Prove the mailbox with a code: `startSocialEmailCode`, then `finishSocialEmailCode`, on the
+ * region `region` names. The ticket lives 15 minutes.
+ */
+export type EmailCodeRequired = { status: "email_code_required"; ticket: string; region: string | null };
+
+/**
+ * The browser came back from linking a social account to the signed-in user
+ * (`startSocialLink`). Finish with `finishSocialLink`.
+ */
+export type SocialLinkReady = { status: "social_link_ready"; ticket: string; region: string | null };
+
+/** A social account linked to the signed-in user. */
+export interface SocialAccount {
+  provider: SocialProvider | (string & {});
+  /** The provider account's email, when it has one. */
+  email: string | null;
+  linked_at: string;
+  last_used_at: string | null;
+}
+
+/** `startSocialLink`: send the browser to `url` (same tab or popup); it is good for `expiresIn` seconds. */
+export interface SocialLinkStart {
+  url: string;
+  expiresIn: number;
+}
+
+/** The providers whose ID tokens `signInWithIdToken` accepts. */
+export type NativeProvider = "google" | "apple";
+
+/** A native sign-in nonce: `hashed` (SHA-256 hex) goes to the provider, `raw` to Fox Login. */
+export type NativeNonce = { raw: string; hashed: string };
+
+/**
  * `link_other_browser`: the magic link is good, but this browser did not ask for it. The link
  * stays usable. Tell the user to open it in the browser where they asked, or to type the
  * six-digit code from the same email there (`signInWithMagicLinkCode`).
@@ -221,7 +254,7 @@ export type LinkRequired = { status: "link_required"; ticket: string; region: st
 export type MagicLinkResult = SignInResult | { status: "link_other_browser" };
 
 /** What `handleRedirect` resolves to for a Fox Login return. */
-export type RedirectResult = MagicLinkResult | LinkRequired | { status: "country_required"; ticket: string } | GoogleProfileRequired;
+export type RedirectResult = MagicLinkResult | LinkRequired | EmailCodeRequired | SocialLinkReady | { status: "country_required"; ticket: string } | GoogleProfileRequired;
 
 /** A new Google user must fill in the application's required fields (and maybe the country). */
 export type GoogleProfileRequired = { status: "profile_required"; ticket: string; fields: string[]; country: string | null };
@@ -302,6 +335,8 @@ export interface Provider {
   team_id?: string | null;
   key_id?: string | null;
   status: "ready" | "not_configured";
+  /** Apple only: on with bundle IDs but no web credentials, so it works only in the iOS app. */
+  native_only?: boolean;
   redirect_url: string | null;
   shown_name: string | null;
 }

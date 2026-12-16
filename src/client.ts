@@ -188,16 +188,24 @@ export interface AppConfig {
   sign_in: { password: boolean; email_code: boolean; magic_link?: boolean; username?: boolean; sms?: boolean };
   /**
    * Which sign-in identifiers sign-up takes (off / optional / required; `phone` is off unless
-   * SMS sign-in is on), guest accounts, and the calling code the sign-in box adds to a national
-   * number (`"90"`). Older servers leave it out (email required, nothing else).
+   * SMS sign-in is on) and the calling code the sign-in box adds to a national number (`"90"`).
+   * Older servers leave it out (email required, nothing else); a `guest` key from older servers
+   * is ignored.
    */
-  identifiers?: { email: FieldMode; phone: FieldMode; username: FieldMode; guest: boolean; default_calling_code: string | null };
+  identifiers?: { email: FieldMode; phone: FieldMode; username: FieldMode; default_calling_code: string | null };
   /** `invitation_only`: hide the sign-up form; people join with `acceptInvitation`. */
   sign_up?: { mode: "public" | "invitation_only" };
   /** `link`: `startPasswordReset` emails a link to your reset page instead of a code. */
   password_reset?: { method: "code" | "link" };
   passkeys?: { enabled: boolean; rp_id?: string };
-  providers: { google: { enabled: boolean }; microsoft?: { enabled: boolean }; github?: { enabled: boolean }; apple?: { enabled: boolean } };
+  providers: { google: { enabled: boolean }; microsoft?: { enabled: boolean }; github?: { enabled: boolean }; apple?: {
+    enabled: boolean;
+    /**
+     * `true` when Apple sign-in works only in the application's iOS app (bundle IDs, no web
+     * credentials): hide the Apple button on web pages, keep it for native sign-in.
+     */
+    native_only?: boolean;
+  } };
   user_fields: {
     /** Built-in fields by key; `email` is one of them (its mode decides whether sign-up asks for an email). */
     fields: Record<string, FieldRule>;
@@ -813,17 +821,6 @@ export class FoxLoginFrontend {
   /** Signs up with the code from `signUp` (sent to the email, else the phone). */
   async verifySignUp(input: { email: string; code: string } | { phone: string; code: string } | { identifier: string; code: string }): Promise<SignInResult> {
     return this.completeSignIn("client.sign_up.verify", input, await this.hostForAny(input));
-  }
-
-  /**
-   * A guest account: no email, phone or password; the user gets a `guest-…` username and is
-   * signed in. Needs the application's `identifiers.guest` (Pro plan; else `403
-   * guest_disabled`). A guest adds an email or phone later with `startIdentifierChange`.
-   */
-  async signUpAsGuest(input: { country: string }): Promise<SignInResult> {
-    const first = await this.hostOf(await this.regionForCountry(input.country));
-    const { r, host } = await this.postFollowingRegion<Session | MfaRequired | RequirementsWire>("client.sign_up.guest", { country: input.country }, first);
-    return this.finishSignIn(r, host);
   }
 
   /**

@@ -7,7 +7,7 @@ import { startIdentifierChange, submitFactor, confirmIdentifierChange, cancelIde
 import * as ex from "../dist/express.js";
 import { tokens } from "./adapter-helpers.js";
 
-// Flexible sign-in identifiers: email may be absent, phone / username / guest sign-ups, the
+// Flexible sign-in identifiers: email may be absent, phone / username sign-ups, the
 // requirements outcome, identifier changes, error codes, the server side. HTTP is mocked.
 
 const hosts = { EU: "https://eu.auth.foxlogin.app", TR: "https://tr.auth.foxlogin.app" };
@@ -54,7 +54,7 @@ test("identifierKind reads the sign-in box like the server", () => {
   assert.deepEqual(identifierKind("ece"), { kind: "username", value: "ece" });
 });
 
-test("a user without an email parses: email null, phone, identifiers", async () => {
+test("a user without an email parses: email null, phone, identifiers (an old `guest` key in identifiers is ignored)", async () => {
   const f = mockFetch({ "/v1/client/app": { body: appConfig({ email: "optional", phone: "optional", username: "optional", guest: false, default_calling_code: "90" }) }, "/v1/client/locate": { body: { region: "TR", host: hosts.TR } }, "/v1/client/sign_in": { body: session() } });
   const fox = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f, regionHosts: hosts });
   const r = await fox.signIn({ identifier: "0532 123 45 67", password: "pw" });
@@ -102,19 +102,9 @@ test("signUp with a username only signs in at once; nothing at all is missing_id
   await assert.rejects(fox.signUp({ username: "ece", country: "TR", labels: { plan: "pro" } }), (e) => e.status === 400 && e.code === ErrorCodes.labelsNotAllowed);
 });
 
-test("signUpAsGuest posts the country; guest_disabled passes through", async () => {
-  let open = true;
-  const f = mockFetch({
-    "/v1/client/app": { body: appConfig() },
-    "/v1/client/sign_up/guest": () => (open ? { body: session({ ...phoneUser, phone: null, username: "guest-k3x9q", identifiers: [] }) } : err(403, "guest_disabled")),
-  });
-  const fox = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f, regionHosts: hosts });
-  const r = await fox.signUpAsGuest({ country: "TR" });
-  assert.equal(r.status, "signed_in");
-  assert.deepEqual(f.last("/v1/client/sign_up/guest").body, { country: "TR" });
-  assert.equal(f.last("/v1/client/sign_up/guest").host, "tr.auth.foxlogin.app");
-  open = false;
-  await assert.rejects(fox.signUpAsGuest({ country: "TR" }), (e) => e.status === 403 && e.code === ErrorCodes.guestDisabled);
+test("no special guest sign-up: signUpAsGuest and guest_disabled are gone", () => {
+  assert.equal(typeof FoxLogin.prototype.signUpAsGuest, "undefined");
+  assert.equal("guestDisabled" in ErrorCodes, false);
 });
 
 test("status requirements: never stored as a session; profile and completeRequirements use the requirements token", async () => {
@@ -361,6 +351,11 @@ test("admin: create with a phone, setLabels, list filters, identifiers, unfreeze
   assert.equal(created.phone_verified, true);
   assert.equal("email" in created, false);
   await assert.rejects(admin.users.create("app_1", { country: "TR" }), (e) => e.code === ErrorCodes.missingIdentifier);
+  // A guest is an ordinary username account the tenant's server makes: username + password + country.
+  await admin.users.create("app_1", { username: "guest-k3x9q", password: "s3cret-pw", country: "TR" });
+  const guest = f.last("/v1/applications/app_1/users").body;
+  assert.deepEqual([guest.username, guest.password, guest.country], ["guest-k3x9q", "s3cret-pw", "TR"]);
+  assert.equal("email" in guest || "phone" in guest || "phone_verified" in guest, false);
 
   const labels = await admin.users.setLabels("app_1", "usr_tr_1", { plan: "pro", roles: ["a", "b"] });
   assert.deepEqual(labels, { plan: "pro", roles: ["a", "b"] });

@@ -61,16 +61,24 @@ export const ErrorCodes = {
   identifiersFrozen: "identifiers_frozen",
   /** 400: sign-up bodies no longer take `labels`; your backend sets them with the secret key. */
   labelsNotAllowed: "labels_not_allowed",
-  /** 403: the application does not offer guest accounts. */
-  guestDisabled: "guest_disabled",
   /** 400: no identifier was given (or none of an enabled kind); `details.identifiers`. */
   missingIdentifier: "missing_identifier",
-  /** 402: a Pro feature (guests, several values of a kind) on the Free plan. */
+  /** 402: a Pro feature (several values of a kind) on the Free plan. */
   planLimit: "plan_limit",
   /** 422: a custom field is deleted only after it has been off for 30 days. */
   customFieldNotDeletable: "custom_field_not_deletable",
   invalidPhone: "invalid_phone",
   invalidUsername: "invalid_username",
+  /** 422: the username is reserved (`admin`, `support`, digits only, ...); `details.field` is `username`. */
+  usernameReserved: "username_reserved",
+  /** 409: the provider account is already linked to another user of the application. */
+  socialAccountInUse: "social_account_in_use",
+  /** 409: the social account is the account's only way to sign in, so it cannot be unlinked. */
+  lastSignInMethod: "last_sign_in_method",
+  /** 422: Apple sign-in of this application works only in its iOS app (no web redirect). */
+  appleNativeOnly: "apple_native_only",
+  /** Not an error but a status: the provider did not verify the email; prove it with a code (`startSocialEmailCode`). */
+  emailCodeRequired: "email_code_required",
 } as const;
 
 export type ErrorCode = (typeof ErrorCodes)[keyof typeof ErrorCodes];

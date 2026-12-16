@@ -5,7 +5,7 @@
 // Every add / change / delete of an identifier needs a strong factor on the account (an
 // authenticator app, a passkey or recovery codes): without one the server answers `403
 // strong_factor_required`. The one exception is the first email or phone of an account that
-// has none (a guest, or a sign-in waiting for `verification_required` / `data_required`): it
+// has none (a username-only account, or a sign-in waiting for `verification_required` / `data_required`): it
 // only needs the code sent to the new value. These calls also work with the requirements token
 // of a sign-in that answered `status: "requirements"`.
 import type { FoxLoginFrontend } from "./client.js";
