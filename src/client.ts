@@ -109,6 +109,29 @@ function detailsOf(d: Partial<RequirementsDetails> | null | undefined): Requirem
   return { fields: Array.isArray(d?.fields) ? d.fields : [], identifiers: Array.isArray(d?.identifiers) ? d.identifiers : [], verify: Array.isArray(d?.verify) ? d.verify : [] };
 }
 
+/** The `localStorage`/`sessionStorage` key a publishable key's session is kept under. Exported
+ *  so a host application can drop another application's stored session on sign-out (two Fox
+ *  Login applications in one browser, e.g. a staff app and a separate platform admin app). */
+export function storageKeyForKey(publishableKey: string): string {
+  return `foxlogin:${publishableKey.slice(0, 24)}`;
+}
+
+/** A lock manager, if this runtime has the Web Locks API (browsers; not Node/Deno/Bun). */
+function locksOf(): { request<T>(name: string, cb: () => Promise<T>): Promise<T> } | null {
+  const n = (globalThis as { navigator?: { locks?: unknown } }).navigator;
+  const l = n?.locks as { request?: (name: string, cb: () => Promise<unknown>) => Promise<unknown> } | undefined;
+  return l && typeof l.request === "function" ? (l as { request<T>(name: string, cb: () => Promise<T>): Promise<T> }) : null;
+}
+
+/** A `BroadcastChannel` for this runtime, if it has one (browsers and workers; not Node < 18's
+ *  default, not Deno/Bun scripts). Used only to tell other tabs of this origin "re-read the
+ *  stored session now" faster than waiting on the `storage` event (which some browsers delay,
+ *  and which never fires in the tab that made the change). */
+function channelFor(name: string): { postMessage(m: unknown): void; close(): void; set onmessage(cb: ((e: { data: unknown }) => void) | null) } | null {
+  const C = (globalThis as { BroadcastChannel?: new (n: string) => { postMessage(m: unknown): void; close(): void; onmessage: ((e: { data: unknown }) => void) | null } }).BroadcastChannel;
+  return C ? new C(name) : null;
+}
+
 /** `pk_live_eu_…` → `eu`. */
 export function regionFromPublishableKey(key: string): string {
   const m = /^pk_(?:live|test)_([a-z]{2})_/.exec(key);
@@ -220,6 +243,8 @@ export class FoxLoginFrontend {
   /** @internal */ magic: string | null = null;
   /** A sign-in that ended in `status: "requirements"`: its restricted token, never a session. */
   /** @internal */ pending: Pending | null = null;
+  /** Cross-tab "you were signed out" signal; null outside a browser. @internal */
+  channel: { postMessage(m: unknown): void; close(): void; onmessage: ((e: { data: unknown }) => void) | null } | null = null;
 
   constructor(opts: FoxLoginOptions) {
     this.key = opts.publishableKey;
@@ -237,10 +262,11 @@ export class FoxLoginFrontend {
       browser: inBrowser(),
       store: this.storage,
     });
-    this.storageKey = `foxlogin:${opts.publishableKey.slice(0, 24)}`;
+    this.storageKey = storageKeyForKey(opts.publishableKey);
     this.entryRegion = (/^pk_(?:live|test)_([a-z]{2})_/.exec(opts.publishableKey)?.[1] ?? "").toUpperCase();
     this.hostOverrides = Object.fromEntries(Object.entries(opts.regionHosts ?? {}).map(([k, v]) => [k.toUpperCase(), v.replace(/\/$/, "")]));
     this.loaded = this.load();
+    this.listenAcrossTabs();
   }
 
   /** @internal */ async load(): Promise<void> {
@@ -251,6 +277,43 @@ export class FoxLoginFrontend {
       } catch {
         await this.storage.remove(this.storageKey);
       }
+    }
+  }
+
+  /**
+   * Keeps every open tab of this origin in step with the one that actually talks to the
+   * server: a `window` `storage` event (fired in every *other* tab when `localStorage`
+   * changes, never in the tab that made the change) re-reads the session this client keeps in
+   * memory, so a refresh or sign-out in one tab is reflected in the others without their own
+   * network call. A same-origin `BroadcastChannel` additionally tells other tabs "you are
+   * signed out" right away (sign-out also clears storage, but `storage` events can lag).
+   * No-op outside a browser or where neither API exists (Node, most workers, `memoryStorage`).
+   */
+  /** @internal */ listenAcrossTabs(): void {
+    const w = (globalThis as { window?: { addEventListener?: (t: string, cb: (e: StorageEvent) => void) => void } }).window;
+    if (w?.addEventListener) {
+      w.addEventListener("storage", (e: StorageEvent) => {
+        if (e.key !== this.storageKey) return;
+        const next = e.newValue ? (JSON.parse(e.newValue) as Stored) : null;
+        const changed = JSON.stringify(next) !== JSON.stringify(this.session);
+        this.session = next;
+        if (changed) this.emit();
+      });
+    }
+    this.channel = inBrowser() ? channelFor(`foxlogin:${this.storageKey}`) : null;
+    // Node (and some test/SSR runtimes) implement BroadcastChannel as a real cross-process
+    // handle that keeps the event loop alive even with no listeners left: unref() it so an
+    // SDK instance never stops a Node script or test runner from exiting (browsers ignore
+    // unref(), which does not exist there, so this is a no-op in real pages/workers).
+    (this.channel as unknown as { unref?: () => void } | null)?.unref?.();
+    if (this.channel) {
+      this.channel.onmessage = (e: { data: unknown }) => {
+        const m = e.data as { type?: string } | undefined;
+        if (m?.type === "signed_out" && this.session !== null) {
+          this.session = null;
+          this.emit();
+        }
+      };
     }
   }
 
@@ -537,6 +600,16 @@ export class FoxLoginFrontend {
     this.session = null;
     await this.storage.remove(this.storageKey);
     if (had) this.emit();
+  }
+
+  /** Clears the local session (storage + memory) and tells other tabs of this origin to sign
+   *  out too, without a server call: used by `signOut` after the server call (which also runs
+   *  even when it fails, since the local state should not outlive it), and safe for a host
+   *  application to call directly on its own sign-out button for a client it never signed in
+   *  with in this tab (e.g. `separateClient()` in fox-commerce-app-tenant's session.tsx). */
+  /** @internal */ async clearEverywhere(): Promise<void> {
+    await this.clear();
+    this.channel?.postMessage({ type: "signed_out" });
   }
 
   /** @internal */ emit(): void {
@@ -861,12 +934,37 @@ export class FoxLoginFrontend {
     return this.refresh();
   }
 
-  /** Forces a refresh. Signs out on an invalid refresh token. */
+  /** Forces a refresh. Signs out on an invalid refresh token. Coordinated with other tabs of
+   *  this origin with a Web Lock keyed on the storage key, where the runtime has one (every
+   *  evergreen browser): only one tab actually calls the server; the others wait for the lock,
+   *  then re-read the session the winner just stored (refresh tokens rotate, so two tabs
+   *  racing an HTTP refresh in parallel would otherwise end the loser's session). Without Web
+   *  Locks (older runtimes, Node), falls back to the single in-process `refreshing` guard,
+   *  which still protects one tab's own concurrent callers. */
   refresh(): Promise<string | null> {
-    this.refreshing ??= this.doRefresh().finally(() => {
+    this.refreshing ??= this.lockedRefresh().finally(() => {
       this.refreshing = null;
     });
     return this.refreshing;
+  }
+
+  /** @internal */ async lockedRefresh(): Promise<string | null> {
+    const locks = locksOf();
+    if (!locks) return this.doRefresh();
+    return locks.request(`foxlogin:refresh:${this.storageKey}`, async () => {
+      // Another tab may have refreshed (and rotated the refresh token) while this tab waited
+      // for the lock: re-read storage first so this tab's call uses the current refresh token
+      // (refresh tokens rotate; sending a stale one would end the session with 401).
+      const raw = await this.storage.get(this.storageKey);
+      if (raw) {
+        try {
+          this.session = JSON.parse(raw) as Stored;
+        } catch {
+          /* kept as-is; doRefresh below will surface the problem */
+        }
+      }
+      return this.doRefresh();
+    });
   }
 
   /** @internal */ async doRefresh(): Promise<string | null> {
@@ -903,6 +1001,9 @@ export class FoxLoginFrontend {
    * The signed-in user changes their own details: `name` and the application's user fields
    * marked "user can edit". `null` (or "") removes a value unless the field is required.
    * Errors: field_not_editable, missing_field, invalid_field, field_taken (see `details.field`).
+   * Sign-in identifiers (email, phone, username) are refused with `409
+   * identifier_change_2fa_required` (`details.field`, `details.factors`, `details.steps`):
+   * change them with `startIdentifierChange` (a strong factor, then a code to the new value).
    */
   async updateProfile(input: { name?: string | null; profile?: Record<string, unknown> }): Promise<User> {
     const u = await this.authedAny<User>("client.profile.update", input);
@@ -1039,13 +1140,15 @@ export class FoxLoginFrontend {
     return this.completeSignIn("client.sign_up.complete", input, await this.hostForAny(input as { email?: string; phone?: string; identifier?: string }));
   }
 
-  /** Ends the session on the server and locally. */
+  /** Ends the session on the server and locally, and tells other tabs of this origin to sign
+   *  out too (`clearEverywhere`: a same-origin `BroadcastChannel` message, backed up by the
+   *  `storage` event every browser already fires when `localStorage` changes). */
   async signOut(): Promise<void> {
     this.pending = null;
     await this.loaded;
     const s = this.session;
     const host = await this.sessionHost();
-    await this.clear();
+    await this.clearEverywhere();
     if (s) {
       try {
         await this.post<void>("client.sign_out", { refresh_token: s.refresh_token }, host);

@@ -345,8 +345,8 @@ operation names (discovery `operations` keys), so every SDK sends the same reque
 | `hostForIdentifier(typed)` | — | (locate) | Classifies with the sign-in box rule, locates that kind, caches per value. |
 | `completeRequirements()` | `client.requirements.complete` | `POST /v1/client/requirements/complete` | Bearer requirements token; see the rule above. |
 | `listIdentifiers()` | `client.identifiers.list` | `GET /v1/client/identifiers` | `{identifiers, factors: {totp, passkey, recovery_codes}, frozen}`. |
-| `startIdentifierChange({action, kind, identifierId?, value?})` | `client.identifiers.changes.create` | `POST /v1/client/identifiers/changes` | Body `{action: "add"|"change"|"delete", kind, identifier_id?, value?}` → `201 {change: {id, action, kind, steps: [{step: "old_code"|"factor"|"new_code", done}], factors, expires_at}}`; SDK returns `change`. |
-| `submitOldCode(changeId, code)` | `client.identifiers.changes.old_code` | `POST /v1/client/identifiers/changes/{change_id}/old_code` | `{code}`. |
+| `startIdentifierChange({action, kind, identifierId?, value?})` | `client.identifiers.changes.create` | `POST /v1/client/identifiers/changes` | Body `{action: "add"|"change"|"delete", kind, identifier_id?, value?}` → `201 {change: {id, action, kind, steps: [{step: "factor"|"new_code", done}], factors, expires_at}}`; SDK returns `change`. Email / phone add or change: `factor` then `new_code` (code to the new value once the factor is done); delete or username: `factor` only. No code to the old value. Guest's first email/phone or a required kind the account lacks: `new_code` only. |
+| `submitOldCode(changeId, code)` | `client.identifiers.changes.old_code` | `POST /v1/client/identifiers/changes/{change_id}/old_code` | `{code}`. **Deprecated**: only legacy changes started before 2026-12-15 carry an `old_code` step. |
 | `passkeyOptionsForChange(changeId)` | `client.identifiers.changes.passkey.options` | `POST /v1/client/identifiers/changes/{change_id}/passkey/options` | `{passkey_token, options}`. |
 | `submitFactor(changeId, {totp} | {recoveryCode} | {passkeyToken, credential})` | `client.identifiers.changes.factor` | `POST /v1/client/identifiers/changes/{change_id}/factor` | Body `{totp}` / `{recovery_code}` / `{passkey_token, credential}`. SMS / email codes never count. |
 | `confirmIdentifierChange(changeId, {code?})` | `client.identifiers.changes.confirm` | `POST /v1/client/identifiers/changes/{change_id}/confirm` | `{user, identifiers}`; the SDK updates its stored user. |
@@ -390,7 +390,8 @@ Expose them as constants (`ErrorCodes` / an enum) and pass them through as the e
 | `link_stale` | 410 | ask for a new link |
 | `requirements_pending` | 403 | `details.requirements`; `refusalOf` → `{code, requirements}` |
 | `identifier_taken` | 409 | |
-| `identifier_change_required` | 409 | `details.field` |
+| `identifier_change_required` | 409 | Management API `users.update`; `details.field`. The owner uses `users.identifiers` (no codes, no 2FA). |
+| `identifier_change_2fa_required` | 409 | End-user `updateProfile` changing email / phone / username; `details.field`, `details.factors` (strong factors the account has; empty = set one up first), `details.steps` (`["factor", "new_code"]`). Use the identifier change flow. |
 | `last_identifier`, `required_identifier` | 409 | |
 | `identifiers_frozen` | 423 | `refusalOf` → `{code}` |
 | `labels_not_allowed` | 400 | sign-up with labels |

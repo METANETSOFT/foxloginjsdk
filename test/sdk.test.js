@@ -28,6 +28,68 @@ test("region comes from the publishable key", () => {
   assert.throws(() => regionFromPublishableKey("pk_live_abc"), FoxLoginError);
 });
 
+// fox-operations#3976: cross-tab session coordination. `localStorage` is shared between "tabs"
+// (two clients backed by the same Map), as it is between real browser tabs of one origin.
+function sharedLocalStorage() {
+  const m = new Map();
+  return { get: (k) => m.get(k) ?? null, set: (k, v) => void m.set(k, v), remove: (k) => void m.delete(k) };
+}
+
+test("cross-tab: signOut in one client is reflected in another sharing the same storage (BroadcastChannel)", async () => {
+  const f = mockFetch({ "/v1/client/sign_in": { body: { user, ...pair(1) } }, "/v1/client/sign_out": { status: 204 } });
+  const storage = sharedLocalStorage();
+  // BroadcastChannel/the `storage` event are browser-only (`inBrowser()` gates the channel):
+  // a bare `document` stand-in is enough to turn them on, as the SDK's own browser detection
+  // only checks for its presence.
+  globalThis.document = {};
+  try {
+    const tabA = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f, storage });
+    await tabA.signIn({ email: "a@b.com", password: "pw" });
+    // tabB is created (and reads the already-signed-in session from the shared storage) only
+    // after tabA has a session, exactly as a second browser tab opened after sign-in would.
+    const tabB = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f, storage });
+    await tabB.ready();
+    assert.equal(tabB.state.status, "signed_in", "tabB started already signed in, from shared storage");
+    const seenB = [];
+    tabB.onChange((s) => seenB.push(s.status));
+    await tabA.signOut();
+    // The channel message is delivered asynchronously; give the microtask/event queue a turn.
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(seenB, ["signed_out"], "tabB's in-memory session was cleared by tabA's sign-out broadcast");
+    tabA.channel?.close();
+    tabB.channel?.close();
+  } finally {
+    delete globalThis.document;
+  }
+});
+
+test("refresh() is coordinated with navigator.locks when present: a second client sharing storage re-reads the current refresh token instead of sending a stale (already-rotated) one", async () => {
+  let refreshes = 0;
+  const f = mockFetch({
+    "/v1/client/sign_in": { body: { user, ...pair(1), expires_in: 30 } },
+    "/v1/client/token": () => {
+      refreshes += 1;
+      return { body: pair(refreshes + 1) };
+    },
+  });
+  const storage = sharedLocalStorage();
+  const tabA = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f, storage });
+  await tabA.signIn({ email: "a@b.com", password: "pw" });
+  await tabA.refresh();
+  assert.equal(refreshes, 1);
+  // A second client reads the already-rotated session from shared storage. Racing both
+  // clients' forced refreshes through the same named lock (Web Locks are keyed by name across
+  // a whole origin, which two instances in one Node process share identically to two real
+  // browser tabs) means the second to run always re-reads storage before it sends its refresh
+  // token, so neither can send the refresh token the other already rotated away — the bug
+  // this fixes (rotation makes a stale concurrent refresh end the session with 401).
+  const tabB = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f, storage });
+  await tabB.ready();
+  const [tokenA, tokenB] = await Promise.all([tabA.lockedRefresh(), tabB.lockedRefresh()]);
+  assert.ok(tokenA && tokenB, "both callers got a token: neither lost its session to the other's rotation");
+  assert.equal(refreshes, 3, "1 initial + 2 serialized-by-the-lock refreshes; no lost race, no stray fourth retry");
+});
+
 test("sign-in stores the session and sends the publishable key", async () => {
   const f = mockFetch({ "/v1/client/sign_in": { body: { user, ...pair(1) } } });
   const fox = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f });

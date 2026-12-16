@@ -220,14 +220,17 @@ test("codes by identifier, password reset by identifier, locate by identifier", 
 });
 
 test("identifier changes: request bodies, factor shapes, confirm updates the stored user, cancel is DELETE", async () => {
-  const change = { id: "chg_1", action: "change", kind: "email", steps: [{ step: "old_code", done: false }, { step: "factor", done: false }, { step: "new_code", done: false }], factors: ["totp", "passkey", "recovery_code"], expires_at: "2026-12-13T01:00:00Z" };
+  // Since 2026-12-15: a strong factor, then the code to the new value; no code to the old value.
+  const change = { id: "chg_1", action: "change", kind: "email", steps: [{ step: "factor", done: false }, { step: "new_code", done: false, sent: false }], factors: ["totp", "passkey", "recovery_code"], expires_at: "2026-12-16T01:00:00Z" };
+  // A legacy change started before 2026-12-15 still carries an old_code step.
+  const legacy = { id: "chg_0", action: "change", kind: "email", steps: [{ step: "old_code", done: false }, { step: "factor", done: false }, { step: "new_code", done: false }], factors: ["totp"], expires_at: "2026-12-15T01:00:00Z" };
   const after = { ...phoneUser, email: "new@b.com", email_verified: true };
   const f = mockFetch({
     "/v1/client/locate": { body: { region: "TR", host: hosts.TR } },
     "/v1/client/sign_in": { body: session() },
     "GET /v1/client/identifiers": { body: { identifiers: phoneUser.identifiers, factors: { totp: true, passkey: false, recovery_codes: true }, frozen: false } },
     "POST /v1/client/identifiers/changes": { status: 201, body: { change } },
-    "POST /v1/client/identifiers/changes/chg_1/old_code": { body: { change } },
+    "POST /v1/client/identifiers/changes/chg_0/old_code": { body: { change: { ...legacy, steps: [{ step: "old_code", done: true }, ...legacy.steps.slice(1)] } } },
     "POST /v1/client/identifiers/changes/chg_1/factor": { body: { change } },
     "POST /v1/client/identifiers/changes/chg_1/confirm": { body: { user: after, identifiers: [] } },
     "DELETE /v1/client/identifiers/changes/chg_1": { status: 204 },
@@ -245,9 +248,12 @@ test("identifier changes: request bodies, factor shapes, confirm updates the sto
   assert.deepEqual(sent.body, { action: "change", kind: "email", identifier_id: "idn_1", value: "new@b.com" });
   assert.equal(sent.headers.authorization, "Bearer at_full");
   assert.equal(sent.host, "tr.auth.foxlogin.app");
+  assert.deepEqual(c.steps.map((s) => s.step), ["factor", "new_code"]);
 
-  await fox.submitOldCode("chg_1", "111111");
-  assert.deepEqual(f.last("/v1/client/identifiers/changes/chg_1/old_code").body, { code: "111111" });
+  // Deprecated, kept for legacy changes that carry an old_code step.
+  const legacyAfter = await fox.submitOldCode("chg_0", "111111");
+  assert.deepEqual(f.last("/v1/client/identifiers/changes/chg_0/old_code").body, { code: "111111" });
+  assert.equal(legacyAfter.steps[0].done, true);
   await submitFactor(fox, "chg_1", { totp: "222222" });
   assert.deepEqual(f.last("/v1/client/identifiers/changes/chg_1/factor").body, { totp: "222222" });
   await fox.submitFactor("chg_1", { recoveryCode: "abcd" });
@@ -311,6 +317,26 @@ test("express: a requirements token is never signed in (403 requirements_pending
   } finally {
     server.close();
   }
+});
+
+test("updateProfile: an identifier change is refused with 409 identifier_change_2fa_required and its details", async () => {
+  const details = { field: "phone", factors: ["totp", "recovery_code"], steps: ["factor", "new_code"] };
+  const f = mockFetch({
+    "/v1/client/locate": { body: { region: "TR", host: hosts.TR } },
+    "/v1/client/sign_in": { body: session() },
+    "PATCH /v1/client/profile": (c) => (c.body.profile?.phone ? err(409, "identifier_change_2fa_required", details) : { body: phoneUser }),
+  });
+  const fox = new FoxLogin({ publishableKey: "pk_live_eu_x", fetch: f, regionHosts: hosts });
+  await fox.signIn({ email: "a@b.com", password: "pw" });
+  await assert.rejects(fox.updateProfile({ profile: { phone: "+905329999999" } }), (e) => {
+    assert.equal(e.name, "FoxLoginError");
+    assert.equal(e.status, 409);
+    assert.equal(e.code, "identifier_change_2fa_required");
+    assert.equal(e.code, ErrorCodes.identifierChange2faRequired);
+    assert.deepEqual(e.details, details);
+    return true;
+  });
+  assert.notEqual(ErrorCodes.identifierChange2faRequired, ErrorCodes.identifierChangeRequired, "the Management API code stays separate");
 });
 
 test("admin: create with a phone, setLabels, list filters, identifiers, unfreeze, links.verify", async () => {

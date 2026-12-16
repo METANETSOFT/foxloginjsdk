@@ -28,11 +28,13 @@ export function listIdentifiers(fox: FoxLoginFrontend): Promise<IdentifierList> 
 
 /**
  * Starts adding, changing or deleting an identifier. `identifierId` names the value to change
- * or delete; `value` is the new one (add, change). The answer lists the steps: `old_code` (a
- * code sent at once to the value being changed, or for an add to a verified channel; then
- * `submitOldCode`), `factor` (`submitFactor` with TOTP, a recovery code or a passkey), and
- * `new_code` (sent to the new value once the others are done; then `confirmIdentifierChange`).
- * A username needs only the factor. Refusals: `403 strong_factor_required`, `423
+ * or delete; `value` is the new one (add, change). The answer lists the steps. An email or
+ * phone add / change: `factor` (`submitFactor` with TOTP, a recovery code or a passkey; SMS
+ * and email codes never count), then `new_code` (sent to the new value once the factor is
+ * done; then `confirmIdentifierChange`). A delete (any kind) or a username add / change:
+ * `factor` only. No code is sent to the old value: the strong factor proves the account. The
+ * first email or phone of an account without a verified channel (a guest), or a kind the
+ * application requires and the account lacks, needs only `new_code`. Refusals: `403 strong_factor_required`, `423
  * identifiers_frozen`, `409 last_identifier` / `required_identifier`, `402 plan_limit`, `400
  * invalid_phone` / `invalid_username`. A value held by another account is not told apart from
  * a free one until the end (its code is never delivered).
@@ -45,7 +47,11 @@ export async function startIdentifierChange(
   return changeOf(await fox.authedAny<{ change: IdentifierChange }>("client.identifiers.changes.create", body));
 }
 
-/** The `old_code` step: the code sent to the value being changed (or to a verified channel). */
+/**
+ * The legacy `old_code` step: the code sent to the value being changed (or to a verified channel).
+ * @deprecated New changes have no `old_code` step (the strong factor proves the account); only
+ * changes started before 2026-12-15 carry an `old_code` step. Kept so those can finish.
+ */
 export async function submitOldCode(fox: FoxLoginFrontend, changeId: string, code: string): Promise<IdentifierChange> {
   return changeOf(await fox.authedAny<{ change: IdentifierChange }>("client.identifiers.changes.old_code", { code }, { change_id: changeId }));
 }
@@ -59,7 +65,7 @@ export async function passkeyOptionsForChange(fox: FoxLoginFrontend, changeId: s
 /**
  * The `factor` step: an authenticator code (`{ totp }`), a recovery code (`{ recoveryCode }`)
  * or a passkey answer (`{ passkeyToken, credential }`). SMS and email codes never count. Once
- * the old code and the factor are done the server sends the code to the new value.
+ * the factor is done the server sends the code to the new value (email, phone).
  */
 export async function submitFactor(fox: FoxLoginFrontend, changeId: string, factor: StrongFactor): Promise<IdentifierChange> {
   return changeOf(await fox.authedAny<{ change: IdentifierChange }>("client.identifiers.changes.factor", factorBody(factor), { change_id: changeId }));

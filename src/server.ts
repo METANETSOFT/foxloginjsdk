@@ -619,7 +619,8 @@ export class FoxLoginAdmin {
       }),
     /**
      * Changes the name or profile values. Sign-in identifiers (email, phone, username) are not
-     * changed here any more: `409 identifier_change_required`; use `users.identifiers`.
+     * changed here any more: `409 identifier_change_required`; use `users.identifiers` (the
+     * owner changes them directly: no codes, no 2FA).
      */
     update: (appId: string, userId: string, input: { name?: string | null; profile?: Record<string, unknown> }) =>
       this.call<User>("users.update", { app_id: appId, user_id: userId }, input),

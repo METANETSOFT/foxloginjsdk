@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Identifier changes: a strong factor, then a code to the new value (2026-12-15)
+
+The server changed how an end user changes their own email, phone or username:
+
+- An email or phone add / change now has the steps `factor` (authenticator app, passkey or
+  recovery code; SMS and email codes never count) then `new_code` (sent to the new value once the
+  factor is done). **No code is sent to the old value any more.** A delete, or a username add /
+  change, has `factor` only. The guest / required-kind exemptions (`new_code` only) are unchanged.
+- `submitOldCode` is **deprecated**: only changes started before 2026-12-15 carry an `old_code`
+  step. It keeps working for those. `IdentifierChangeStep.step` keeps `"old_code"` for them.
+- `updateProfile` changing an email, phone or username now answers `409
+  identifier_change_2fa_required` (new `ErrorCodes.identifierChange2faRequired`) with
+  `details.field`, `details.factors` (the strong factors the account has; empty means set one up
+  first) and `details.steps` (`["factor", "new_code"]`). Use `startIdentifierChange`.
+- The Management API is unchanged: `users.update` still answers `409
+  identifier_change_required`, and the owner changes identifiers directly with
+  `users.identifiers` (no codes, no 2FA).
+- `foxlogin/frontend/profile-phone` (`startProfilePhone`, `confirmProfilePhone`,
+  `removeProfilePhone`) and the `client.profile.phone.*` operations are removed (never in a
+  release): the server has no such routes; the sign-in phone changes with
+  `startIdentifierChange({ action: "add" | "change" | "delete", kind: "phone", ... })`.
+
 ### Security fix (fox-operations#3960): `applicationId` is required by default
 
 Every application in a region signs session tokens with the same region key, so a valid

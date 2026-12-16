@@ -40,8 +40,19 @@ export const ErrorCodes = {
   requirementsPending: "requirements_pending",
   /** 409: another account holds the value (also while it is pending or quarantined). */
   identifierTaken: "identifier_taken",
-  /** 409: email, phone and username are changed with the identifier endpoints, not a profile or user update; `details.field`. */
+  /**
+   * 409 (Management API `users.update`): email, phone and username are changed with
+   * `users.identifiers`, not a user update; `details.field`. Owners need no codes and no 2FA.
+   */
   identifierChangeRequired: "identifier_change_required",
+  /**
+   * 409 (end-user `updateProfile`): email, phone and username are changed with the identifier
+   * change flow (`startIdentifierChange`), which needs a strong factor and then a code sent to
+   * the new value. `details.field` (`email` | `phone` | `username`), `details.factors` (the
+   * strong factors the account has; empty means set one up first), `details.steps`
+   * (`["factor", "new_code"]`).
+   */
+  identifierChange2faRequired: "identifier_change_2fa_required",
   /** 409: the account's last identifier cannot be removed. */
   lastIdentifier: "last_identifier",
   /** 409: the last value of a kind the application requires cannot be removed. */
